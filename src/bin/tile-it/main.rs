@@ -1,7 +1,11 @@
+mod canvas;
+
 use std::path::PathBuf;
 
 use eframe::egui;
 use tile_it::FloorPlan;
+
+use crate::canvas::Canvas;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -18,6 +22,7 @@ fn main() -> eframe::Result {
 #[derive(Default)]
 struct App {
     plan: FloorPlan,
+    canvas: Canvas,
     /// File the plan was last saved to or loaded from.
     path: Option<PathBuf>,
     /// Outcome of the last file operation, shown in the status bar.
@@ -46,6 +51,7 @@ impl App {
 
     fn new_plan(&mut self) {
         self.plan = FloorPlan::dummy();
+        self.canvas.zoom_to_fit();
         self.path = None;
         self.status.clear();
     }
@@ -60,6 +66,7 @@ impl App {
         match FloorPlan::load(&path) {
             Ok(plan) => {
                 self.plan = plan;
+                self.canvas.zoom_to_fit();
                 self.status = format!("Loaded {}", path.display());
                 self.path = Some(path);
             }
@@ -111,6 +118,11 @@ impl App {
                     ui.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
+            ui.menu_button("View", |ui| {
+                if ui.button("Zoom to Fit").clicked() {
+                    self.canvas.zoom_to_fit();
+                }
+            });
         });
     }
 
@@ -126,42 +138,13 @@ impl App {
             }
         });
     }
-
-    /// Draw the outline of the room, scaled to fit the canvas.
-    fn canvas(&self, ui: &mut egui::Ui) {
-        const MARGIN: f32 = 32.0;
-
-        let (canvas, _response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
-        let corners: Vec<egui::Pos2> = (self.plan.outline.corners.iter())
-            .map(|corner| egui::pos2(corner.position.x as f32, corner.position.y as f32))
-            .collect();
-        if corners.is_empty() {
-            return;
-        }
-
-        let bounds = egui::Rect::from_points(&corners);
-        let available = (canvas.size() - egui::Vec2::splat(2.0 * MARGIN)).max(egui::Vec2::ZERO);
-        let scale = (available.x / bounds.width()).min(available.y / bounds.height());
-        // A single corner has no extent to fit.
-        let scale = if scale.is_finite() { scale } else { 1.0 };
-        let on_canvas: Vec<egui::Pos2> = (corners.iter())
-            .map(|&corner| canvas.center() + (corner - bounds.center()) * scale)
-            .collect();
-
-        let painter = ui.painter_at(canvas);
-        let color = ui.visuals().text_color();
-        for &corner in &on_canvas {
-            painter.circle_filled(corner, 4.0, color);
-        }
-        painter.add(egui::Shape::closed_line(on_canvas, (2.0, color)));
-    }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui));
-        egui::CentralPanel::default().show(ui, |ui| self.canvas(ui));
+        egui::CentralPanel::default().show(ui, |ui| self.canvas.ui(ui, &mut self.plan.outline));
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
