@@ -144,7 +144,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui));
-        egui::CentralPanel::default().show(ui, |ui| self.canvas.ui(ui, &mut self.plan.outline));
+        egui::CentralPanel::no_frame().show(ui, |ui| self.canvas.ui(ui, &mut self.plan.outline));
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

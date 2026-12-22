@@ -9,24 +9,62 @@ const CORNER_RADIUS: f32 = 4.0;
 /// Side of the square around a corner that grabs it.
 const CORNER_GRAB_SIZE: f32 = 16.0;
 
+/// Bounds of the zoom, in screen points per millimeter.
+const SCALE_RANGE: (f64, f64) = (0.002, 20.0);
+/// Zoom factor per point of scroll, as an exponent.
+const SCROLL_ZOOM_SPEED: f32 = 0.005;
+
+/// The grid lines are never closer than this on screen.
+const GRID_MIN_SPACING: f64 = 12.0;
+/// One grid line out of this many is a major one.
+const GRID_MAJOR_EVERY: i64 = 10;
+
+// The canvas keeps its own dark palette whatever the theme of the app.
+const BACKGROUND: egui::Color32 = egui::Color32::from_gray(34);
+const GRID_MINOR: egui::Color32 = egui::Color32::from_gray(41);
+const GRID_MAJOR: egui::Color32 = egui::Color32::from_gray(50);
+const OUTLINE: egui::Color32 = egui::Color32::from_gray(215);
+const LABEL: egui::Color32 = egui::Color32::from_gray(170);
+const HIGHLIGHT: egui::Color32 = egui::Color32::from_rgb(90, 170, 255);
+
 #[derive(Default)]
 pub struct Canvas {
-    /// `None` until the first frame, and to ask for a new fit.
-    view: Option<View>,
+    view: View,
+    fit: Fit,
     /// Offset from the pointer to the corner being dragged, so that the corner
     /// does not jump under the pointer when grabbed off-center.
     grab_offset: egui::Vec2,
 }
 
+/// Whether the view follows the outline or the user.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Fit {
+    /// The outline is to be fitted on the next frame.
+    #[default]
+    Pending,
+    /// The outline was fitted to a canvas of this size, and is fitted again
+    /// when the canvas is resized.
+    Fitted(egui::Vec2),
+    /// The user panned or zoomed: the view is left alone.
+    Manual,
+}
+
 /// The mapping between the floor, in millimeters, and the screen.
 #[derive(Clone, Copy)]
 struct View {
-    /// Size of the canvas this view was fitted to.
-    canvas_size: egui::Vec2,
     /// Point of the floor shown at the center of the canvas.
     center: Point,
     /// Screen points per millimeter.
     scale: f64,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            center: Point::new(0.0, 0.0),
+            scale: 1.0,
+        }
+    }
 }
 
 impl View {
@@ -41,15 +79,12 @@ impl View {
         let scale = (f64::from(available.x) / (max_x - min_x))
             .min(f64::from(available.y) / (max_y - min_y));
         // An outline without extent, or a canvas without room, has no fit.
-        let fits = scale.is_finite() && scale > 0.0;
+        if !scale.is_finite() || scale <= 0.0 {
+            return Self::default();
+        }
         Self {
-            canvas_size,
-            center: if fits {
-                Point::new((min_x + max_x) / 2.0, (min_y + max_y) / 2.0)
-            } else {
-                Point::new(0.0, 0.0)
-            },
-            scale: if fits { scale } else { 1.0 },
+            center: Point::new((min_x + max_x) / 2.0, (min_y + max_y) / 2.0),
+            scale: scale.clamp(SCALE_RANGE.0, SCALE_RANGE.1),
         }
     }
 
@@ -68,49 +103,109 @@ impl View {
             self.center.y + f64::from(offset.y) / self.scale,
         )
     }
+
+    /// Move the floor by an offset on screen.
+    fn pan(&mut self, delta: egui::Vec2) {
+        self.center.x -= f64::from(delta.x) / self.scale;
+        self.center.y -= f64::from(delta.y) / self.scale;
+    }
+
+    /// Zoom by `factor`, keeping the point of the floor under `anchor` in place.
+    fn zoom(&mut self, factor: f64, anchor: egui::Pos2, canvas: egui::Rect) {
+        let anchored = self.to_floor(anchor, canvas);
+        self.scale = (self.scale * factor).clamp(SCALE_RANGE.0, SCALE_RANGE.1);
+        let offset = anchor - canvas.center();
+        self.center = Point::new(
+            anchored.x - f64::from(offset.x) / self.scale,
+            anchored.y - f64::from(offset.y) / self.scale,
+        );
+    }
 }
 
 impl Canvas {
     /// Fit the outline to the canvas again on the next frame.
     pub fn zoom_to_fit(&mut self) {
-        self.view = None;
+        self.fit = Fit::Pending;
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, outline: &mut Outline) {
-        let (canvas, _response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+        let (canvas, response) =
+            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        if response.double_clicked() {
+            self.zoom_to_fit();
+        }
         // The view is not fitted again while the outline is edited: it would
         // move under the pointer.
-        let view = match self.view {
-            Some(view) if view.canvas_size == canvas.size() => view,
-            _ => View::fit(outline, canvas.size()),
-        };
-        self.view = Some(view);
+        if self.fit == Fit::Pending
+            || matches!(self.fit, Fit::Fitted(size) if size != canvas.size())
+        {
+            self.view = View::fit(outline, canvas.size());
+            self.fit = Fit::Fitted(canvas.size());
+        }
+        self.pan_and_zoom(ui, &response, canvas);
+        let view = self.view;
 
+        // The corners are added after the canvas, so they take the pointer
+        // over it.
         let active_corner = self.drag_corners(ui, outline, view, canvas);
 
         let painter = ui.painter_at(canvas);
-        let color = ui.visuals().text_color();
+        painter.rect_filled(canvas, 0.0, BACKGROUND);
+        grid(&painter, view, canvas);
+
         let on_screen: Vec<egui::Pos2> = (outline.corners.iter())
             .map(|corner| view.to_screen(corner.position, canvas))
             .collect();
-        painter.add(egui::Shape::closed_line(on_screen.clone(), (2.0, color)));
+        painter.add(egui::Shape::closed_line(on_screen.clone(), (2.0, OUTLINE)));
 
         if on_screen.len() > 1 {
             for (index, &start) in on_screen.iter().enumerate() {
                 let end = on_screen[(index + 1) % on_screen.len()];
                 let middle = start + (end - start) / 2.0;
                 let length = format!("{:.0} mm", outline.edge_length(index));
-                length_label(ui, &painter, middle, length);
+                length_label(&painter, middle, length);
             }
         }
 
         for (index, &corner) in on_screen.iter().enumerate() {
             if active_corner == Some(index) {
-                let highlight = ui.visuals().selection.bg_fill;
-                painter.circle_filled(corner, CORNER_RADIUS + 2.0, highlight);
+                painter.circle_filled(corner, CORNER_RADIUS + 2.0, HIGHLIGHT);
             } else {
-                painter.circle_filled(corner, CORNER_RADIUS, color);
+                painter.circle_filled(corner, CORNER_RADIUS, OUTLINE);
             }
+        }
+    }
+
+    /// Pan by dragging the background, zoom around the pointer by scrolling or
+    /// pinching.
+    fn pan_and_zoom(
+        &mut self,
+        ui: &egui::Ui,
+        canvas_response: &egui::Response,
+        canvas: egui::Rect,
+    ) {
+        if canvas_response.dragged() {
+            self.view.pan(canvas_response.drag_delta());
+            self.fit = Fit::Manual;
+            ui.set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+
+        if !canvas_response.contains_pointer() {
+            return;
+        }
+        let (pointer, scroll, pinch) = ui.input(|input| {
+            (
+                input.pointer.hover_pos(),
+                input.smooth_scroll_delta().y,
+                input.zoom_delta(),
+            )
+        });
+        let factor = pinch * (scroll * SCROLL_ZOOM_SPEED).exp();
+        if let Some(pointer) = pointer
+            && factor != 1.0
+        {
+            self.view.zoom(f64::from(factor), pointer, canvas);
+            self.fit = Fit::Manual;
         }
     }
 
@@ -153,12 +248,39 @@ impl Canvas {
     }
 }
 
+/// Draw a grid aligned on the floor, whose step is the smallest power of ten
+/// millimeters that keeps the lines apart on screen.
+fn grid(painter: &egui::Painter, view: View, canvas: egui::Rect) {
+    let step = 10f64.powf((GRID_MIN_SPACING / view.scale).log10().ceil());
+    let (min, max) = (
+        view.to_floor(canvas.min, canvas),
+        view.to_floor(canvas.max, canvas),
+    );
+    let lines = |from: f64, to: f64| (from / step).ceil() as i64..=(to / step).floor() as i64;
+    let color = |index: i64| match index % GRID_MAJOR_EVERY {
+        0 => GRID_MAJOR,
+        _ => GRID_MINOR,
+    };
+
+    for index in lines(min.x, max.x) {
+        let x = view
+            .to_screen(Point::new(index as f64 * step, 0.0), canvas)
+            .x;
+        painter.vline(x, canvas.y_range(), (1.0, color(index)));
+    }
+    for index in lines(min.y, max.y) {
+        let y = view
+            .to_screen(Point::new(0.0, index as f64 * step), canvas)
+            .y;
+        painter.hline(canvas.x_range(), y, (1.0, color(index)));
+    }
+}
+
 /// Draw the length of an edge centered on `center`, on an opaque background to
 /// stay readable over the edge.
-fn length_label(ui: &egui::Ui, painter: &egui::Painter, center: egui::Pos2, length: String) {
-    let color = ui.visuals().text_color();
-    let galley = painter.layout_no_wrap(length, egui::FontId::proportional(13.0), color);
+fn length_label(painter: &egui::Painter, center: egui::Pos2, length: String) {
+    let galley = painter.layout_no_wrap(length, egui::FontId::proportional(13.0), LABEL);
     let rect = egui::Rect::from_center_size(center, galley.size());
-    painter.rect_filled(rect.expand(3.0), 3.0, ui.visuals().panel_fill);
-    painter.galley(rect.min, galley, color);
+    painter.rect_filled(rect.expand(3.0), 3.0, BACKGROUND);
+    painter.galley(rect.min, galley, LABEL);
 }
