@@ -1,7 +1,7 @@
 //! The canvas the outline of the room is drawn and edited on.
 
 use eframe::egui;
-use tile_it::{Edge, Outline, Pin, Point};
+use tile_it::{Edge, Orientation, Outline, Pin, Point};
 
 /// Space kept free around the outline when fitting it to the canvas.
 const MARGIN: f32 = 48.0;
@@ -27,9 +27,22 @@ const GRID_MINOR: egui::Color32 = egui::Color32::from_gray(41);
 const GRID_MAJOR: egui::Color32 = egui::Color32::from_gray(50);
 const OUTLINE: egui::Color32 = egui::Color32::from_gray(215);
 const LABEL: egui::Color32 = egui::Color32::from_gray(170);
+/// Color of the pins that hold.
+const PIN: egui::Color32 = egui::Color32::from_gray(240);
+const ICON_BACKGROUND: egui::Color32 = egui::Color32::from_gray(62);
 const HIGHLIGHT: egui::Color32 = egui::Color32::from_rgb(90, 170, 255);
 /// Color of the corners and edges whose pins are in conflict.
 const CONFLICT: egui::Color32 = egui::Color32::from_rgb(235, 85, 85);
+
+const LABEL_FONT_SIZE: f32 = 13.0;
+/// Side of the icon of a pinned orientation.
+const ICON_SIZE: f32 = 14.0;
+const ICON_GAP: f32 = 4.0;
+/// Distance from a corner to the center of the label of its pinned angle.
+const ANGLE_LABEL_DISTANCE: f32 = 26.0;
+/// Offset between the two layers of a bold text: the fonts of egui have no
+/// bold face.
+const BOLD_OFFSET: f32 = 0.6;
 
 const EDGE_WIDTH: f32 = 2.0;
 /// Width of an edge whose length and direction are both set by the pins.
@@ -74,17 +87,15 @@ impl Conflict {
         }
     }
 
-    /// Whether to draw a corner as in conflict.
-    fn has_corner(&self, index: usize) -> bool {
+    /// Whether to draw a pin as in conflict.
+    fn has(&self, pin: Pin) -> bool {
         // Pins that conflict but cannot be told apart all show.
-        self.conflicting.is_empty() || self.conflicting.contains(&Pin::Angle(index))
+        self.conflicting.is_empty() || self.conflicting.contains(&pin)
     }
 
     /// Whether to draw an edge as in conflict.
     fn has_edge(&self, index: usize) -> bool {
-        self.conflicting.is_empty()
-            || self.conflicting.contains(&Pin::Length(index))
-            || self.conflicting.contains(&Pin::Orientation(index))
+        self.has(Pin::Length(index)) || self.has(Pin::Orientation(index))
     }
 }
 
@@ -252,16 +263,35 @@ impl Canvas {
             };
             painter.line_segment([start, end], (width, color));
         }
+        // The color of a pin, which is only drawn when set.
+        let pin_color = |pin: Pin| match conflict {
+            Some(conflict) if conflict.has(pin) => CONFLICT,
+            _ => PIN,
+        };
         for (index, (&start, &end)) in edges().enumerate() {
+            let edge = &outline.corners[index].edge;
+            let length = match edge.length {
+                Some(pinned) => Text::bold(millimeters(pinned), pin_color(Pin::Length(index))),
+                None => Text::plain(millimeters(outline.edge_length(index))),
+            };
+            let orientation = (edge.orientation)
+                .map(|orientation| (orientation, pin_color(Pin::Orientation(index))));
             let middle = start + (end - start) / 2.0;
-            let length = format!("{:.0} mm", outline.edge_length(index));
-            length_label(&painter, middle, length);
+            edge_label(&painter, middle, orientation, length);
+        }
+        let inward = inward_directions(&on_screen);
+        for (index, corner) in outline.corners.iter().enumerate() {
+            if let Some(angle) = corner.angle {
+                let center = on_screen[index] + inward[index] * ANGLE_LABEL_DISTANCE;
+                let angle = Text::bold(degrees(angle), pin_color(Pin::Angle(index)));
+                edge_label(&painter, center, None, angle);
+            }
         }
 
         for (index, &corner) in on_screen.iter().enumerate() {
             if active_corner == Some(index) {
                 painter.circle_filled(corner, CORNER_RADIUS + 2.0, HIGHLIGHT);
-            } else if conflict.is_some_and(|conflict| conflict.has_corner(index)) {
+            } else if conflict.is_some_and(|conflict| conflict.has(Pin::Angle(index))) {
                 painter.circle_filled(corner, CORNER_RADIUS + 2.0, CONFLICT);
             } else {
                 painter.circle_filled(corner, CORNER_RADIUS, OUTLINE);
@@ -475,11 +505,115 @@ fn grid(painter: &egui::Painter, view: View, canvas: egui::Rect) {
     }
 }
 
-/// Draw the length of an edge centered on `center`, on an opaque background to
-/// stay readable over the edge.
-fn length_label(painter: &egui::Painter, center: egui::Pos2, length: String) {
-    let galley = painter.layout_no_wrap(length, egui::FontId::proportional(13.0), LABEL);
-    let rect = egui::Rect::from_center_size(center, galley.size());
+/// A value with at most one decimal, shown only when it is not zero.
+fn rounded(value: f64) -> String {
+    let rounded = (value * 10.0).round() / 10.0;
+    match rounded.fract() == 0.0 {
+        true => format!("{rounded:.0}"),
+        false => format!("{rounded:.1}"),
+    }
+}
+
+fn millimeters(length: f64) -> String {
+    format!("{} mm", rounded(length))
+}
+
+fn degrees(angle: f64) -> String {
+    format!("{}°", rounded(angle))
+}
+
+/// For each corner, the direction pointing inside the room between its two
+/// edges, on screen.
+fn inward_directions(corners: &[egui::Pos2]) -> Vec<egui::Vec2> {
+    let at = |index: usize| corners[index % corners.len()];
+    let area: f32 = (0..corners.len())
+        .map(|index| at(index).x * at(index + 1).y - at(index + 1).x * at(index).y)
+        .sum();
+    (0..corners.len())
+        .map(|index| {
+            let corner = at(index);
+            let to_previous = (at(index + corners.len() - 1) - corner).normalized();
+            let to_next = (at(index + 1) - corner).normalized();
+            // The inside of the room is on this side of the edge leaving the
+            // corner.
+            let inside = egui::vec2(-to_next.y, to_next.x) * area.signum();
+            let bisector = to_previous + to_next;
+            if bisector.length() < 1e-3 {
+                // The edges are aligned.
+                inside
+            } else if bisector.dot(inside) < 0.0 {
+                // The corner is reflex.
+                -bisector.normalized()
+            } else {
+                bisector.normalized()
+            }
+        })
+        .collect()
+}
+
+/// A text of a label.
+struct Text {
+    text: String,
+    color: egui::Color32,
+    bold: bool,
+}
+
+impl Text {
+    fn plain(text: String) -> Self {
+        Self {
+            text,
+            color: LABEL,
+            bold: false,
+        }
+    }
+
+    fn bold(text: String, color: egui::Color32) -> Self {
+        Self {
+            text,
+            color,
+            bold: true,
+        }
+    }
+}
+
+/// Draw a label centered on `center`, on an opaque background to stay readable
+/// over the outline: the icon of a pinned orientation, if any, then a text.
+fn edge_label(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    orientation: Option<(Orientation, egui::Color32)>,
+    text: Text,
+) {
+    let font = egui::FontId::proportional(LABEL_FONT_SIZE);
+    let galley = painter.layout_no_wrap(text.text, font, text.color);
+    let (icon_width, icon_height) = match orientation {
+        Some(_) => (ICON_SIZE + ICON_GAP, ICON_SIZE),
+        None => (0.0, 0.0),
+    };
+    let size = egui::vec2(
+        icon_width + galley.size().x,
+        galley.size().y.max(icon_height),
+    );
+    let rect = egui::Rect::from_center_size(center, size);
     painter.rect_filled(rect.expand(3.0), 3.0, BACKGROUND);
-    painter.galley(rect.min, galley, LABEL);
+
+    if let Some((orientation, color)) = orientation {
+        let icon = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + ICON_SIZE / 2.0, center.y),
+            egui::Vec2::splat(ICON_SIZE),
+        );
+        painter.rect_filled(icon, 3.0, ICON_BACKGROUND);
+        let half = match orientation {
+            Orientation::Horizontal => egui::vec2(ICON_SIZE / 2.0 - 3.0, 0.0),
+            Orientation::Vertical => egui::vec2(0.0, ICON_SIZE / 2.0 - 3.0),
+        };
+        painter.line_segment([icon.center() - half, icon.center() + half], (2.0, color));
+    }
+
+    let text_pos = egui::pos2(rect.left() + icon_width, center.y - galley.size().y / 2.0);
+    if text.bold {
+        let offset = egui::vec2(BOLD_OFFSET, 0.0);
+        painter.galley(text_pos + offset, galley.clone(), text.color);
+    }
+    painter.galley(text_pos, galley, text.color);
 }
