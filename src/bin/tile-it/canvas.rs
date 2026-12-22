@@ -35,11 +35,11 @@ const HIGHLIGHT: egui::Color32 = egui::Color32::from_rgb(90, 170, 255);
 const CONFLICT: egui::Color32 = egui::Color32::from_rgb(235, 85, 85);
 
 const LABEL_FONT_SIZE: f32 = 13.0;
-/// Side of the icon of a pinned orientation.
+/// Side of the icon of a pin.
 const ICON_SIZE: f32 = 14.0;
 const ICON_GAP: f32 = 4.0;
 /// Distance from a corner to the center of the label of its pinned angle.
-const ANGLE_LABEL_DISTANCE: f32 = 26.0;
+const ANGLE_LABEL_DISTANCE: f32 = 40.0;
 /// Offset between the two layers of a bold text: the fonts of egui have no
 /// bold face.
 const BOLD_OFFSET: f32 = 0.6;
@@ -295,8 +295,17 @@ impl Canvas {
         let hovered = (response.hover_pos())
             .filter(|_| !response.dragged() && !ui.input(|input| input.modifiers.shift))
             .and_then(|pointer| self.hit(outline, canvas, pointer));
-        if hovered.is_some() {
+        if let Some(Hit::Edge(index) | Hit::Angle(index)) = hovered
+            && let Some(corner) = outline.corners.get(index)
+        {
             ui.set_cursor_icon(egui::CursorIcon::PointingHand);
+            let status = match hovered {
+                Some(Hit::Edge(_)) => {
+                    lock_status(corner.edge.length, outline.edge_length(index), millimeters)
+                }
+                _ => lock_status(corner.angle, outline.corner_angle(index), degrees),
+            };
+            response.clone().on_hover_text_at_pointer(status);
         }
         // The view is not fitted again while the outline is edited: it would
         // move under the pointer.
@@ -366,11 +375,13 @@ impl Canvas {
                 Some(true) => CONSTRAINED_EDGE_WIDTH,
                 _ => EDGE_WIDTH,
             };
-            let width = match hovered == Some(Hit::Edge(index)) {
+            let is_hovered = hovered == Some(Hit::Edge(index));
+            let width = match is_hovered {
                 true => width + HOVERED_EDGE_GROWTH,
                 false => width,
             };
             let color = match conflict {
+                _ if is_hovered => HIGHLIGHT,
                 Some(conflict) if conflict.has_edge(index) => CONFLICT,
                 _ => OUTLINE,
             };
@@ -389,10 +400,12 @@ impl Canvas {
                 None => Text::plain(millimeters(outline.edge_length(index))),
             };
             let orientation = (edge.orientation)
-                .map(|orientation| (orientation, pin_color(Pin::Orientation(index))));
+                .map(|orientation| (orientation.into(), pin_color(Pin::Orientation(index))));
+            let lock = (edge.length).map(|_| (Icon::Lock, pin_color(Pin::Length(index))));
+            let icons: Vec<_> = orientation.into_iter().chain(lock).collect();
             let middle = start + (end - start) / 2.0;
             let hovered = hovered == Some(Hit::Edge(index));
-            edge_labels.push(label(&painter, middle, orientation, length, hovered));
+            edge_labels.push(label(&painter, middle, &icons, length, hovered));
         }
         self.edge_labels = edge_labels;
         self.angle_labels.clear();
@@ -400,9 +413,10 @@ impl Canvas {
         for (index, corner) in outline.corners.iter().enumerate() {
             if let Some(angle) = corner.angle {
                 let center = on_screen[index] + inward[index] * ANGLE_LABEL_DISTANCE;
-                let angle = Text::bold(degrees(angle), pin_color(Pin::Angle(index)));
+                let color = pin_color(Pin::Angle(index));
+                let angle = Text::bold(degrees(angle), color);
                 let hovered = hovered == Some(Hit::Angle(index));
-                let drawn = label(&painter, center, None, angle, hovered);
+                let drawn = label(&painter, center, &[(Icon::Lock, color)], angle, hovered);
                 self.angle_labels.push((index, drawn));
             }
         }
@@ -459,22 +473,23 @@ impl Canvas {
         });
     }
 
-    /// Show the editor under what it pins: a field for the value, pinned with
-    /// enter or by clicking away, and a button to remove the pin.
+    /// Show the editor under what it locks: a field for the value, locked with
+    /// enter or by clicking away, and a button to unlock it.
     fn show_editor(&mut self, ui: &egui::Ui, outline: &mut Outline, on_screen: &[egui::Pos2]) {
         let Some(editor) = &mut self.editor else {
             return;
         };
         let at = |index: usize| on_screen.get(index % on_screen.len().max(1)).copied();
-        let (anchor, unit) = match editor.pin {
+        let (anchor, unit, title) = match editor.pin {
             Pin::Length(index) => (
                 at(index)
                     .zip(at(index + 1))
                     .map(|(start, end)| start + (end - start) / 2.0),
                 "mm",
+                "Lock length",
             ),
-            Pin::Angle(index) => (at(index), "°"),
-            Pin::Orientation(_) => (None, ""),
+            Pin::Angle(index) => (at(index), "°", "Lock angle"),
+            Pin::Orientation(_) => (None, "", ""),
         };
         let is_pinned = pinned_value(outline, editor.pin).is_some_and(|pinned| pinned.is_some());
         let Some(anchor) = anchor else {
@@ -490,6 +505,8 @@ impl Canvas {
             .fixed_pos(anchor + egui::vec2(0.0, EDITOR_OFFSET))
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    // Entering a value is what locks it.
+                    ui.weak(title);
                     ui.horizontal(|ui| {
                         let text_color = match editor.value() {
                             Some(_) => None,
@@ -509,10 +526,7 @@ impl Canvas {
                         entered = field.response.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter));
                         ui.label(unit);
-                        erased = ui
-                            .add_enabled(is_pinned, egui::Button::new("Erase"))
-                            .on_hover_text("Remove the pin")
-                            .clicked();
+                        erased = is_pinned && ui.button("Unlock").clicked();
                     });
                 });
             });
@@ -697,22 +711,34 @@ impl Canvas {
         let mut removed_corner = None;
         let mut edited_corner = None;
         let can_remove = outline.can_remove_corner();
+        let angles: Vec<f64> = (0..outline.corners.len())
+            .map(|index| outline.corner_angle(index))
+            .collect();
         for (index, corner) in outline.corners.iter_mut().enumerate() {
             let on_screen = view.to_screen(corner.position, canvas);
             let grab_area =
                 egui::Rect::from_center_size(on_screen, egui::Vec2::splat(CORNER_GRAB_SIZE));
             let id = ui.scope_id().with(("corner", index));
-            let response = ui.interact(grab_area, id, egui::Sense::click_and_drag());
+            let response = ui
+                .interact(grab_area, id, egui::Sense::click_and_drag())
+                .on_hover_text(lock_status(corner.angle, angles[index], degrees));
+            let mut unlocked = false;
             response.context_menu(|ui| {
-                if edit_button(ui, "Set angle…") {
+                if edit_button(ui, "Lock angle…") {
                     edited_corner = Some(index);
                 }
+                if corner.angle.is_some() && ui.button("Unlock angle").clicked() {
+                    unlocked = true;
+                }
                 ui.separator();
-                let delete = ui.add_enabled(can_remove, egui::Button::new("Delete"));
+                let delete = ui.add_enabled(can_remove, egui::Button::new("Delete corner"));
                 if delete.clicked() {
                     removed_corner = Some(index);
                 }
             });
+            if unlocked {
+                corner.angle = None;
+            }
 
             if response.double_clicked() {
                 edited_corner = Some(index);
@@ -883,14 +909,66 @@ impl Text {
     }
 }
 
+/// The icon of a pin, shown before the value it applies to.
+#[derive(Clone, Copy)]
+enum Icon {
+    Horizontal,
+    Vertical,
+    /// A locked length or angle.
+    Lock,
+}
+
+impl From<Orientation> for Icon {
+    fn from(orientation: Orientation) -> Self {
+        match orientation {
+            Orientation::Horizontal => Self::Horizontal,
+            Orientation::Vertical => Self::Vertical,
+        }
+    }
+}
+
+impl Icon {
+    /// Draw the icon in a square.
+    fn paint(self, painter: &egui::Painter, square: egui::Rect, color: egui::Color32) {
+        painter.rect_filled(square, 3.0, ICON_BACKGROUND);
+        let center = square.center();
+        // The icons are designed for a square of `ICON_SIZE`.
+        let unit = square.width() / ICON_SIZE;
+        let at = |x: f32, y: f32| center + egui::vec2(x, y) * unit;
+        match self {
+            Self::Horizontal => {
+                painter.line_segment([at(-4.0, 0.0), at(4.0, 0.0)], (2.0, color));
+            }
+            Self::Vertical => {
+                painter.line_segment([at(0.0, -4.0), at(0.0, 4.0)], (2.0, color));
+            }
+            Self::Lock => {
+                let body = egui::Rect::from_min_max(at(-3.5, -0.5), at(3.5, 4.5));
+                painter.rect_filled(body, 1.0, color);
+                // The shackle: half a circle over the body, on two legs.
+                let (radius, top) = (2.2, -2.2);
+                let arc = (0..=8).map(|step| {
+                    let angle = std::f32::consts::PI * (1.0 + step as f32 / 8.0);
+                    at(radius * angle.cos(), top + radius * angle.sin())
+                });
+                let shackle: Vec<egui::Pos2> = std::iter::once(at(-radius, -0.5))
+                    .chain(arc)
+                    .chain(std::iter::once(at(radius, -0.5)))
+                    .collect();
+                painter.add(egui::Shape::line(shackle, (1.5, color)));
+            }
+        }
+    }
+}
+
 /// Draw a label centered on `center`, on an opaque background to stay readable
-/// over the outline: the icon of a pinned orientation, if any, then a text.
+/// over the outline: the icons of the pins, if any, then a text.
 ///
 /// Returns where it was drawn.
 fn label(
     painter: &egui::Painter,
     center: egui::Pos2,
-    orientation: Option<(Orientation, egui::Color32)>,
+    icons: &[(Icon, egui::Color32)],
     text: Text,
     hovered: bool,
 ) -> egui::Rect {
@@ -902,13 +980,14 @@ fn label(
     let font = egui::FontId::proportional(grown(LABEL_FONT_SIZE));
     let galley = painter.layout_no_wrap(text.text, font, text.color);
     let icon_size = grown(ICON_SIZE);
-    let (icon_width, icon_height) = match orientation {
-        Some(_) => (icon_size + ICON_GAP, icon_size),
-        None => (0.0, 0.0),
+    let icons_width = icons.len() as f32 * (icon_size + ICON_GAP);
+    let icons_height = match icons.is_empty() {
+        true => 0.0,
+        false => icon_size,
     };
     let size = egui::vec2(
-        icon_width + galley.size().x,
-        galley.size().y.max(icon_height),
+        icons_width + galley.size().x,
+        galley.size().y.max(icons_height),
     );
     let rect = egui::Rect::from_center_size(center, size);
     let background = rect.expand(3.0);
@@ -917,26 +996,31 @@ fn label(
         painter.rect_stroke(background, 3.0, (1.0, HIGHLIGHT), egui::StrokeKind::Outside);
     }
 
-    if let Some((orientation, color)) = orientation {
-        let icon = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + icon_size / 2.0, center.y),
+    for (position, &(icon, color)) in icons.iter().enumerate() {
+        let left = rect.left() + position as f32 * (icon_size + ICON_GAP);
+        let square = egui::Rect::from_center_size(
+            egui::pos2(left + icon_size / 2.0, center.y),
             egui::Vec2::splat(icon_size),
         );
-        painter.rect_filled(icon, 3.0, ICON_BACKGROUND);
-        let half = match orientation {
-            Orientation::Horizontal => egui::vec2(icon_size / 2.0 - 3.0, 0.0),
-            Orientation::Vertical => egui::vec2(0.0, icon_size / 2.0 - 3.0),
-        };
-        painter.line_segment([icon.center() - half, icon.center() + half], (2.0, color));
+        icon.paint(painter, square, color);
     }
 
-    let text_pos = egui::pos2(rect.left() + icon_width, center.y - galley.size().y / 2.0);
+    let text_pos = egui::pos2(rect.left() + icons_width, center.y - galley.size().y / 2.0);
     if text.bold {
         let offset = egui::vec2(BOLD_OFFSET, 0.0);
         painter.galley(text_pos + offset, galley.clone(), text.color);
     }
     painter.galley(text_pos, galley, text.color);
     background
+}
+
+/// What the tooltip of a length or an angle tells: whether it is locked, and
+/// what a double click does about it.
+fn lock_status(locked: Option<f64>, current: f64, format: fn(f64) -> String) -> String {
+    match locked {
+        Some(locked) => format!("Locked at {} · double-click to change", format(locked)),
+        None => format!("{}, not locked · double-click to lock", format(current)),
+    }
 }
 
 /// A button of a context menu opening a pin editor, which tells that a double
@@ -954,13 +1038,16 @@ fn menu(ui: &mut egui::Ui, outline: &mut Outline, hit: Hit) -> Option<Pin> {
     let corner = outline.corners.get_mut(index)?;
     match hit {
         Hit::Edge(_) => {
-            if edit_button(ui, "Set length…") {
+            if edit_button(ui, "Lock length…") {
                 return Some(Pin::Length(index));
+            }
+            if corner.edge.length.is_some() && ui.button("Unlock length").clicked() {
+                corner.edge.length = None;
             }
             ui.separator();
             let pinned = &mut corner.edge.orientation;
             for (orientation, name) in [
-                (None, "No constraint"),
+                (None, "Free"),
                 (Some(Orientation::Horizontal), "Horizontal"),
                 (Some(Orientation::Vertical), "Vertical"),
             ] {
@@ -970,11 +1057,10 @@ fn menu(ui: &mut egui::Ui, outline: &mut Outline, hit: Hit) -> Option<Pin> {
             }
         }
         Hit::Angle(_) => {
-            if edit_button(ui, "Set angle…") {
+            if edit_button(ui, "Lock angle…") {
                 return Some(Pin::Angle(index));
             }
-            ui.separator();
-            if ui.button("Delete").clicked() {
+            if ui.button("Unlock angle").clicked() {
                 corner.angle = None;
             }
         }
@@ -1010,6 +1096,8 @@ mod tests {
             .with_accessibility_check(false)
             // Short enough for two clicks in a row to make a double click.
             .with_step_dt(1.0 / 60.0)
+            // A tooltip takes a few frames to settle.
+            .with_max_steps(20)
             .with_size(egui::vec2(900.0, 700.0))
             .build_ui_state(
                 |ui, state: &mut State| {
@@ -1164,7 +1252,7 @@ mod tests {
         let at = edge_label(&tested, 0);
         double_click(&mut tested, at);
         assert_eq!(editor(&tested), Some((Pin::Length(0), "4000")));
-        choose(&mut tested, "Erase");
+        choose(&mut tested, "Unlock");
         assert_eq!(editor(&tested), None);
         assert_eq!(outline(&tested).corners[0].edge.length, None);
     }
@@ -1216,7 +1304,7 @@ mod tests {
         let mut tested = canvas();
         let at = on_edge(&tested, 4);
         right_click(&mut tested, at);
-        choose(&mut tested, "Set length");
+        choose(&mut tested, "Lock length");
         assert_eq!(editor(&tested), Some((Pin::Length(4), "2500")));
     }
 
@@ -1225,8 +1313,36 @@ mod tests {
         let mut tested = canvas();
         let at = edge_label(&tested, 0);
         right_click(&mut tested, at);
-        choose(&mut tested, "No constraint");
+        choose(&mut tested, "Free");
         assert_eq!(outline(&tested).corners[0].edge.orientation, None);
+    }
+
+    #[test]
+    fn the_menus_unlock_what_is_locked() {
+        let mut tested = canvas();
+        let at = on_edge(&tested, 0);
+        right_click(&mut tested, at);
+        choose(&mut tested, "Unlock length");
+        assert_eq!(outline(&tested).corners[0].edge.length, None);
+
+        let at = corner(&tested, 0);
+        right_click(&mut tested, at);
+        choose(&mut tested, "Unlock angle");
+        assert_eq!(outline(&tested).corners[0].angle, None);
+
+        // What is not locked has nothing to unlock.
+        let at = on_edge(&tested, 4);
+        right_click(&mut tested, at);
+        assert!(tested.query_by_label("Unlock length").is_none());
+    }
+
+    #[test]
+    fn the_editor_only_unlocks_what_is_locked() {
+        let mut tested = canvas();
+        let at = edge_label(&tested, 2);
+        double_click(&mut tested, at);
+        assert!(tested.query_by_label("Lock length").is_some());
+        assert!(tested.query_by_label("Unlock").is_none());
     }
 
     #[test]
@@ -1234,7 +1350,7 @@ mod tests {
         let mut tested = canvas();
         let at = corner(&tested, 2);
         right_click(&mut tested, at);
-        choose(&mut tested, "Set angle");
+        choose(&mut tested, "Lock angle");
         assert_eq!(editor(&tested), Some((Pin::Angle(2), "90")));
     }
 
@@ -1243,12 +1359,12 @@ mod tests {
         let mut tested = canvas();
         let at = angle_label(&tested, 3);
         right_click(&mut tested, at);
-        choose(&mut tested, "Set angle");
+        choose(&mut tested, "Lock angle");
         assert_eq!(editor(&tested), Some((Pin::Angle(3), "270")));
         press_key(&mut tested, egui::Key::Escape);
 
         right_click(&mut tested, at);
-        choose(&mut tested, "Delete");
+        choose(&mut tested, "Unlock angle");
         assert_eq!(outline(&tested).corners[3].angle, None);
     }
 
@@ -1257,8 +1373,8 @@ mod tests {
         let mut tested = canvas();
         let at = empty_space(&tested);
         right_click(&mut tested, at);
-        assert!(tested.query_by_label("Delete").is_none());
-        assert!(tested.query_by_label_contains("Set length").is_none());
+        assert!(tested.query_by_label_contains("Lock length").is_none());
+        assert!(tested.query_by_label("Free").is_none());
     }
 
     /// Press the primary button at `from`, move to `to` and release it.

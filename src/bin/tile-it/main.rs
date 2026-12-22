@@ -139,7 +139,7 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.weak(
                     "Drag a corner or an edge to move it · Shift+click an edge to add a corner · \
-                     Double-click to pin · Right-click for more",
+                     Double-click to lock · Right-click for more",
                 );
             });
         });
