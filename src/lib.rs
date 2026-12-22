@@ -5,8 +5,10 @@ use std::{fs, io, path::Path};
 use serde::{Deserialize, Serialize};
 
 pub mod legacy;
+mod outline;
 mod versioned;
 
+pub use outline::{Corner, Edge, Orientation, Outline, Point};
 pub use versioned::VersionedFloorPlan;
 
 #[derive(Debug, thiserror::Error)]
@@ -21,21 +23,35 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// The shape of a room to tile.
 ///
-/// Placeholder: for now a floor plan is only a description.
-///
 /// This is always the latest schema. It is never serialized bare, but wrapped
 /// in a [`VersionedFloorPlan`]. Once the app is released, a change that breaks
 /// its serialized form needs a new schema version, see [`legacy`]. Until then
 /// the first version is edited in place.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FloorPlan {
-    pub description: String,
+    pub outline: Outline,
 }
 
 impl FloorPlan {
+    /// An L-shaped room, with a few pins matching its geometry.
     pub fn dummy() -> Self {
+        let mut corners = vec![
+            Corner::at(0.0, 0.0),
+            Corner::at(4000.0, 0.0),
+            Corner::at(4000.0, 2000.0),
+            Corner::at(2500.0, 2000.0),
+            Corner::at(2500.0, 3000.0),
+            Corner::at(0.0, 3000.0),
+        ];
+        corners[0].angle = Some(90.0);
+        corners[0].edge = Edge {
+            length: Some(4000.0),
+            orientation: Some(Orientation::Horizontal),
+        };
+        corners[1].edge.orientation = Some(Orientation::Vertical);
+        corners[3].angle = Some(270.0);
         Self {
-            description: "Dummy floor plan".to_owned(),
+            outline: Outline { corners },
         }
     }
 
@@ -70,9 +86,7 @@ mod tests {
 
     #[test]
     fn json_round_trip() {
-        let plan = FloorPlan {
-            description: "Kitchen".to_owned(),
-        };
+        let plan = FloorPlan::dummy();
         let json = plan.to_json().unwrap();
         assert_eq!(FloorPlan::from_json(&json).unwrap(), plan);
     }
@@ -91,8 +105,34 @@ mod tests {
     /// stay loadable forever.
     #[test]
     fn loads_a_v1_file() {
-        let plan = FloorPlan::from_json(r#"{"version": "V1", "description": "Kitchen"}"#).unwrap();
-        assert_eq!(plan.description, "Kitchen");
+        let json = r#"{
+            "version": "V1",
+            "outline": {
+                "corners": [
+                    {
+                        "position": { "x": 0.0, "y": 0.0 },
+                        "angle": 90.0,
+                        "edge": { "length": 1000.0, "orientation": "Horizontal" }
+                    },
+                    { "position": { "x": 1000.0, "y": 0.0 }, "edge": {} },
+                    { "position": { "x": 0.0, "y": 1000.0 } }
+                ]
+            }
+        }"#;
+        let mut corners = vec![
+            Corner::at(0.0, 0.0),
+            Corner::at(1000.0, 0.0),
+            Corner::at(0.0, 1000.0),
+        ];
+        corners[0].angle = Some(90.0);
+        corners[0].edge = Edge {
+            length: Some(1000.0),
+            orientation: Some(Orientation::Horizontal),
+        };
+        let expected = FloorPlan {
+            outline: Outline { corners },
+        };
+        assert_eq!(FloorPlan::from_json(json).unwrap(), expected);
     }
 
     #[test]
@@ -104,13 +144,13 @@ mod tests {
 
     #[test]
     fn rejects_an_unversioned_file() {
-        let result = FloorPlan::from_json(r#"{"description": "Kitchen"}"#);
+        let result = FloorPlan::from_json(r#"{"outline": {"corners": []}}"#);
         assert!(matches!(result, Err(Error::Json(_))));
     }
 
     #[test]
     fn rejects_an_unknown_version() {
-        let result = FloorPlan::from_json(r#"{"version": "V999", "description": "Kitchen"}"#);
+        let result = FloorPlan::from_json(r#"{"version": "V999", "outline": {"corners": []}}"#);
         assert!(matches!(result, Err(Error::Json(_))));
     }
 }
