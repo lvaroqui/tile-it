@@ -1,0 +1,235 @@
+{
+  "version": "V1",
+  "outline": {
+    "corners": [
+      {
+        "position": {
+          "x": 4367.646696428303,
+          "y": -5405.1975777716525
+        },
+        "edge": {
+          "length": 3040.0,
+          "orientation": "Vertical"
+        }
+      },
+      {
+        "position": {
+          "x": 4367.646696428104,
+          "y": -2365.197577771596
+        },
+        "edge": {
+          "length": 1210.0,
+          "orientation": "Horizontal"
+        }
+      },
+      {
+        "position": {
+          "x": 5577.646696428075,
+          "y": -2365.1975777715083
+        },
+        "edge": {
+          "length": 1680.0,
+          "orientation": "Vertical"
+        }
+      },
+      {
+        "position": {
+          "x": 5577.646696427997,
+          "y": -685.197577771426
+        },
+        "edge": {
+          "length": 691.0,
+          "orientation": "Horizontal"
+        }
+      },
+      {
+        "position": {
+          "x": 4886.6466964279625,
+          "y": -685.1975777713878
+        },
+        "edge": {
+          "length": 20.0,
+          "orientation": "Vertical"
+        }
+      },
+      {
+        "position": {
+          "x": 4886.6466964279625,
+          "y": -665.1975777712842
+        },
+        "edge": {
+          "length": 65.0,
+          "orientation": "Horizontal"
+        }
+      },
+      {
+        "position": {
+          "x": 4951.646696427924,
+          "y": -665.1975777712832
+        },
+        "edge": {
+          "length": 603.0,
+          "orientation": "Vertical"
+        }
+      },
+      {
+        "position": {
+          "x": 4951.6466964279125,
+          "y": -62.19757777116229
+        },
+        "edge": {
+          "length": 1625.0,
+          "orientation": "Horizontal"
+        }
+      },
+      {
+        "position": {
+          "x": 3326.646696427874,
+          "y": -62.19757777087489
+        },
+        "edge": {
+          "length": 1780.0,
+          "orientation": "Vertical"
+        }
+      },
+      {
+        "position": {
+          "x": 3326.6466964277697,
+          "y": -1842.1975777707457
+        },
+        "edge": {
+          "length": 70.0,
+          "orientation": "Horizontal"
+        }
+      },
+      {
+        "position": {
+          "x": 3396.6466964277333,
+          "y": -1842.1975777707453
+        },
+        "edge": {
+          "length": 20.0,
+          "orientation": "Vertical"
+        }
+      },
+      {
+        "position": {
+          "x": 3396.6466964277333,
+          "y": -1862.1975777706184
+        },
+        "edge": {
+          "length": 1017.0,
+          "orientation": "Horizontal"
+        }
+      },
+      {
+        "position": {
+          "x": 2379.6466964277024,
+          "y": -1862.197577770511
+        },
+        "edge": {
+          "length": 20.0,
+          "orientation": "Vertical"
+        }
+      },
+      {
+        "position": {
+          "x": 2379.6466964277024,
+          "y": -1842.1975777703956
+        },
+        "edge": {
+          "length": 70.0,
+          "orientation": "Horizontal"
+        }
+      },
+      {
+        "position": {
+          "x": 2449.6466964276788,
+          "y": -1842.1975777703951
+        },
+        "edge": {
+          "length": 850.0,
+          "orientation": "Vertical"
+        }
+      },
+      {
+        "position": {
+          "x": 2449.646696427666,
+          "y": -992.1975777702992
+        },
+        "edge": {
+          "length": 1200.0,
+          "orientation": "Horizontal"
+        }
+      },
+      {
+        "position": {
+          "x": 1249.6466964276497,
+          "y": -992.1975777701973
+        },
+        "edge": {
+          "length": 70.0,
+          "orientation": "Vertical"
+        }
+      },
+      {
+        "position": {
+          "x": 1249.6466964276497,
+          "y": -1062.1975777701282
+        },
+        "edge": {
+          "length": 20.0,
+          "orientation": "Horizontal"
+        }
+      },
+      {
+        "position": {
+          "x": 1229.646696427641,
+          "y": -1062.1975777701282
+        },
+        "edge": {
+          "length": 372.0,
+          "orientation": "Vertical"
+        }
+      },
+      {
+        "position": {
+          "x": 1229.6466964276406,
+          "y": -690.1975777700918
+        },
+        "edge": {
+          "length": 890.0,
+          "orientation": "Horizontal"
+        }
+      },
+      {
+        "position": {
+          "x": 339.64669642764056,
+          "y": -690.1975777700791
+        },
+        "edge": {
+          "length": 1670.0
+        }
+      },
+      {
+        "position": {
+          "x": -1152.0953709501027,
+          "y": -1440.9342855548798
+        },
+        "edge": {
+          "length": 4420.0
+        }
+      },
+      {
+        "position": {
+          "x": 802.6466964283209,
+          "y": -5405.197577772102
+        },
+        "edge": {
+          "length": 3565.0,
+          "orientation": "Horizontal"
+        }
+      }
+    ]
+  }
+}
