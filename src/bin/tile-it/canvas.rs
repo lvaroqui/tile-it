@@ -8,6 +8,8 @@ const MARGIN: f32 = 48.0;
 const CORNER_RADIUS: f32 = 4.0;
 /// Side of the square around a corner that grabs it.
 const CORNER_GRAB_SIZE: f32 = 16.0;
+/// Distance from an edge within which a corner can be inserted on it.
+const EDGE_GRAB_DISTANCE: f32 = 8.0;
 
 /// Bounds of the zoom, in screen points per millimeter.
 const SCALE_RANGE: (f64, f64) = (0.002, 20.0);
@@ -34,6 +36,9 @@ pub struct Canvas {
     /// Offset from the pointer to the corner being dragged, so that the corner
     /// does not jump under the pointer when grabbed off-center.
     grab_offset: egui::Vec2,
+    /// Corner just inserted, following the pointer until the button that
+    /// inserted it is released.
+    inserted_corner: Option<usize>,
 }
 
 /// Whether the view follows the outline or the user.
@@ -131,7 +136,8 @@ impl Canvas {
     pub fn ui(&mut self, ui: &mut egui::Ui, outline: &mut Outline) {
         let (canvas, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
-        if response.double_clicked() {
+        // A double click with shift is two corners inserted in a row.
+        if response.double_clicked() && !ui.input(|input| input.modifiers.shift) {
             self.zoom_to_fit();
         }
         // The view is not fitted again while the outline is edited: it would
@@ -142,12 +148,18 @@ impl Canvas {
             self.view = View::fit(outline, canvas.size());
             self.fit = Fit::Fitted(canvas.size());
         }
-        self.pan_and_zoom(ui, &response, canvas);
+        let insertion_preview = self.insert_corners(ui, &response, outline, canvas);
+        // The drag that follows an insertion moves the new corner.
+        if self.inserted_corner.is_none() {
+            self.pan_and_zoom(ui, &response, canvas);
+        }
         let view = self.view;
 
         // The corners are added after the canvas, so they take the pointer
         // over it.
-        let active_corner = self.drag_corners(ui, outline, view, canvas);
+        let active_corner = self
+            .edit_corners(ui, outline, view, canvas)
+            .or(self.inserted_corner);
 
         let painter = ui.painter_at(canvas);
         painter.rect_filled(canvas, 0.0, BACKGROUND);
@@ -174,6 +186,60 @@ impl Canvas {
                 painter.circle_filled(corner, CORNER_RADIUS, OUTLINE);
             }
         }
+        if let Some(preview) = insertion_preview {
+            painter.circle_filled(preview, CORNER_RADIUS + 2.0, BACKGROUND);
+            painter.circle_stroke(preview, CORNER_RADIUS + 2.0, (2.0, HIGHLIGHT));
+        }
+    }
+
+    /// Insert a corner on the edge under the pointer when it is pressed with
+    /// shift, then let the new corner follow the pointer until it is released.
+    ///
+    /// Returns where a press would insert a corner, on screen, if anywhere.
+    fn insert_corners(
+        &mut self,
+        ui: &egui::Ui,
+        canvas_response: &egui::Response,
+        outline: &mut Outline,
+        canvas: egui::Rect,
+    ) -> Option<egui::Pos2> {
+        let view = self.view;
+        let (pointer, shift, pressed, down) = ui.input(|input| {
+            (
+                input.pointer.latest_pos(),
+                input.modifiers.shift,
+                input.pointer.primary_pressed(),
+                input.pointer.primary_down(),
+            )
+        });
+
+        if let Some(index) = self.inserted_corner {
+            match outline.corners.get_mut(index) {
+                Some(corner) if down => {
+                    if let Some(pointer) = pointer {
+                        corner.position = snapped(view, pointer + self.grab_offset, canvas);
+                    }
+                    ui.set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+                _ => self.inserted_corner = None,
+            }
+            return None;
+        }
+
+        // The canvas is not hovered when a corner is, which takes the pointer.
+        if !shift || !canvas_response.hovered() {
+            return None;
+        }
+        let pointer = pointer?;
+        let (edge, on_edge) = closest_edge(outline, view, canvas, pointer)?;
+        ui.set_cursor_icon(egui::CursorIcon::Crosshair);
+        if pressed {
+            let index = outline.insert_corner(edge, snapped(view, on_edge, canvas));
+            self.inserted_corner = Some(index);
+            self.grab_offset = on_edge - pointer;
+            return None;
+        }
+        Some(on_edge)
     }
 
     /// Pan by dragging the background, zoom around the pointer by scrolling or
@@ -209,10 +275,11 @@ impl Canvas {
         }
     }
 
-    /// Move the corners dragged by the pointer, snapping them to the millimeter.
+    /// Move the corners dragged by the pointer, and remove the ones deleted from
+    /// their context menu.
     ///
     /// Returns the index of the corner hovered or dragged, if any.
-    fn drag_corners(
+    fn edit_corners(
         &mut self,
         ui: &egui::Ui,
         outline: &mut Outline,
@@ -220,23 +287,30 @@ impl Canvas {
         canvas: egui::Rect,
     ) -> Option<usize> {
         let mut active_corner = None;
+        let mut removed_corner = None;
+        let can_remove = outline.can_remove_corner();
         for (index, corner) in outline.corners.iter_mut().enumerate() {
             let on_screen = view.to_screen(corner.position, canvas);
             let grab_area =
                 egui::Rect::from_center_size(on_screen, egui::Vec2::splat(CORNER_GRAB_SIZE));
             let id = ui.scope_id().with(("corner", index));
-            let response = ui.interact(grab_area, id, egui::Sense::drag());
+            let response = ui.interact(grab_area, id, egui::Sense::click_and_drag());
+            response.context_menu(|ui| {
+                let delete = ui.add_enabled(can_remove, egui::Button::new("Delete"));
+                if delete.clicked() {
+                    removed_corner = Some(index);
+                }
+            });
 
             if response.drag_started()
                 && let Some(pointer) = response.interact_pointer_pos()
             {
                 self.grab_offset = on_screen - pointer;
             }
-            if response.dragged()
+            if response.dragged_by(egui::PointerButton::Primary)
                 && let Some(pointer) = response.interact_pointer_pos()
             {
-                let position = view.to_floor(pointer + self.grab_offset, canvas);
-                corner.position = Point::new(position.x.round(), position.y.round());
+                corner.position = snapped(view, pointer + self.grab_offset, canvas);
                 ui.set_cursor_icon(egui::CursorIcon::Grabbing);
                 active_corner = Some(index);
             } else if response.hovered() {
@@ -244,8 +318,50 @@ impl Canvas {
                 active_corner = Some(index);
             }
         }
+        if let Some(index) = removed_corner {
+            outline.remove_corner(index);
+            return None;
+        }
         active_corner
     }
+}
+
+/// The point of the floor under `pos`, snapped to the millimeter.
+fn snapped(view: View, pos: egui::Pos2, canvas: egui::Rect) -> Point {
+    let point = view.to_floor(pos, canvas);
+    Point::new(point.x.round(), point.y.round())
+}
+
+/// The edge passing the closest to `pointer` within [`EDGE_GRAB_DISTANCE`], as
+/// the index of the corner it leaves and the point of it the closest to the
+/// pointer, on screen.
+fn closest_edge(
+    outline: &Outline,
+    view: View,
+    canvas: egui::Rect,
+    pointer: egui::Pos2,
+) -> Option<(usize, egui::Pos2)> {
+    let on_screen = |index: usize| {
+        let corner = &outline.corners[index % outline.corners.len()];
+        view.to_screen(corner.position, canvas)
+    };
+    (0..outline.corners.len())
+        .map(|index| {
+            let (start, end) = (on_screen(index), on_screen(index + 1));
+            let along = end - start;
+            let ratio = (pointer - start).dot(along) / along.length_sq();
+            // A zero-length edge has no direction to project on.
+            let ratio = if ratio.is_finite() {
+                ratio.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (index, start + along * ratio)
+        })
+        .map(|(index, on_edge)| (index, on_edge, on_edge.distance(pointer)))
+        .filter(|&(_, _, distance)| distance <= EDGE_GRAB_DISTANCE)
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(index, on_edge, _)| (index, on_edge))
 }
 
 /// Draw a grid aligned on the floor, whose step is the smallest power of ten

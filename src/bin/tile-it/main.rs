@@ -136,6 +136,9 @@ impl App {
                 ui.separator();
                 ui.label(&self.status);
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.weak("Shift+click an edge to add a corner · Right-click a corner to delete it");
+            });
         });
     }
 }

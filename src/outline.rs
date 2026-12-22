@@ -71,6 +71,59 @@ pub enum Orientation {
 }
 
 impl Outline {
+    /// An outline with fewer corners does not enclose a room.
+    pub const MIN_CORNERS: usize = 3;
+
+    /// Split the edge leaving the corner at `edge` with a new corner at
+    /// `position`, and return the index of the new corner.
+    ///
+    /// Both halves keep the pinned orientation of the edge, but not its pinned
+    /// length, which neither of them has.
+    ///
+    /// # Panics
+    ///
+    /// If `edge` is out of bounds.
+    pub fn insert_corner(&mut self, edge: usize, position: Point) -> usize {
+        let split = &mut self.corners[edge].edge;
+        split.length = None;
+        let corner = Corner {
+            position,
+            angle: None,
+            edge: split.clone(),
+        };
+        self.corners.insert(edge + 1, corner);
+        edge + 1
+    }
+
+    /// Whether [`Outline::remove_corner`] can remove a corner.
+    pub fn can_remove_corner(&self) -> bool {
+        self.corners.len() > Self::MIN_CORNERS
+    }
+
+    /// Remove the corner at `index`, joining its neighbors by a single edge.
+    ///
+    /// The new edge has no pin, and the neighbors lose their pinned angle, as
+    /// the removal changes it.
+    ///
+    /// Returns `false`, leaving the outline as it is, when it is down to
+    /// [`Outline::MIN_CORNERS`].
+    ///
+    /// # Panics
+    ///
+    /// If `index` is out of bounds.
+    pub fn remove_corner(&mut self, index: usize) -> bool {
+        if !self.can_remove_corner() {
+            return false;
+        }
+        let count = self.corners.len();
+        let previous = &mut self.corners[(index + count - 1) % count];
+        previous.angle = None;
+        previous.edge = Edge::default();
+        self.corners[(index + 1) % count].angle = None;
+        self.corners.remove(index);
+        true
+    }
+
     /// Position of a corner, with the index wrapping around the loop.
     fn position(&self, index: usize) -> Point {
         self.corners[index % self.corners.len()].position
@@ -171,6 +224,85 @@ mod tests {
         for (index, angle) in angles.into_iter().enumerate() {
             assert_close(outline.corner_angle(index), angle);
         }
+    }
+
+    fn pinned_l_shape() -> Outline {
+        let mut outline = l_shape();
+        for corner in &mut outline.corners {
+            corner.angle = Some(90.0);
+            corner.edge = Edge {
+                length: Some(1.0),
+                orientation: Some(Orientation::Horizontal),
+            };
+        }
+        outline
+    }
+
+    #[test]
+    fn inserted_corner_splits_the_edge() {
+        let mut outline = pinned_l_shape();
+        let index = outline.insert_corner(1, Point::new(4000.0, 500.0));
+
+        assert_eq!(index, 2);
+        assert_eq!(outline.corners.len(), 7);
+        assert_eq!(outline.corners[2].position, Point::new(4000.0, 500.0));
+        assert_eq!(outline.corners[2].angle, None);
+        for half in [1, 2] {
+            let edge = &outline.corners[half].edge;
+            assert_eq!(edge.length, None);
+            assert_eq!(edge.orientation, Some(Orientation::Horizontal));
+        }
+        // The rest of the outline keeps its pins.
+        assert_eq!(outline.corners[1].angle, Some(90.0));
+        assert_eq!(outline.corners[3], pinned_l_shape().corners[2]);
+    }
+
+    #[test]
+    fn corner_inserted_on_the_last_edge_is_the_last_corner() {
+        let mut outline = l_shape();
+        let index = outline.insert_corner(5, Point::new(0.0, 1500.0));
+        assert_eq!(index, 6);
+        assert_close(outline.edge_length(5), 1500.0);
+        assert_close(outline.edge_length(6), 1500.0);
+    }
+
+    #[test]
+    fn removed_corner_joins_its_neighbors() {
+        let mut outline = pinned_l_shape();
+        assert!(outline.remove_corner(3));
+
+        assert_eq!(outline.corners.len(), 5);
+        assert_close(outline.edge_length(2), 1500.0_f64.hypot(1000.0));
+        // The joining edge and the angles of both neighbors lose their pins.
+        assert_eq!(outline.corners[2].edge, Edge::default());
+        assert_eq!(outline.corners[2].angle, None);
+        assert_eq!(outline.corners[3].angle, None);
+        // The rest of the outline keeps its pins.
+        assert_eq!(outline.corners[3].edge, pinned_l_shape().corners[4].edge);
+        assert_eq!(outline.corners[1], pinned_l_shape().corners[1]);
+    }
+
+    #[test]
+    fn removing_the_first_corner_wraps_to_the_last() {
+        let mut outline = pinned_l_shape();
+        assert!(outline.remove_corner(0));
+
+        assert_eq!(outline.corners.len(), 5);
+        assert_eq!(outline.corners[4].edge, Edge::default());
+        assert_eq!(outline.corners[4].angle, None);
+        assert_eq!(outline.corners[0].angle, None);
+    }
+
+    #[test]
+    fn an_outline_keeps_three_corners() {
+        let mut outline = l_shape();
+        while outline.can_remove_corner() {
+            assert!(outline.remove_corner(0));
+        }
+        let triangle = outline.clone();
+        assert_eq!(triangle.corners.len(), 3);
+        assert!(!outline.remove_corner(0));
+        assert_eq!(outline, triangle);
     }
 
     #[test]
