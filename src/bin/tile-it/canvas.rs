@@ -168,15 +168,24 @@ impl Canvas {
         let on_screen: Vec<egui::Pos2> = (outline.corners.iter())
             .map(|corner| view.to_screen(corner.position, canvas))
             .collect();
-        painter.add(egui::Shape::closed_line(on_screen.clone(), (2.0, OUTLINE)));
-
-        if on_screen.len() > 1 {
-            for (index, &start) in on_screen.iter().enumerate() {
-                let end = on_screen[(index + 1) % on_screen.len()];
-                let middle = start + (end - start) / 2.0;
-                let length = format!("{:.0} mm", outline.edge_length(index));
-                length_label(&painter, middle, length);
-            }
+        let edges = || {
+            let ends = on_screen.iter().cycle().skip(1);
+            on_screen.iter().zip(ends).take(match on_screen.len() {
+                0 | 1 => 0,
+                // Two corners are joined by a single visible edge.
+                2 => 1,
+                count => count,
+            })
+        };
+        // Each edge is its own segment: joined as a path, two edges meeting at
+        // a sharp angle would get a miter reaching far beyond their corner.
+        for (&start, &end) in edges() {
+            painter.line_segment([start, end], (2.0, OUTLINE));
+        }
+        for (index, (&start, &end)) in edges().enumerate() {
+            let middle = start + (end - start) / 2.0;
+            let length = format!("{:.0} mm", outline.edge_length(index));
+            length_label(&painter, middle, length);
         }
 
         for (index, &corner) in on_screen.iter().enumerate() {
