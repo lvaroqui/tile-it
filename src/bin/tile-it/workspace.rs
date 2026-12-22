@@ -2,7 +2,7 @@
 
 use eframe::egui;
 use history_tree::History;
-use tile_it::FloorPlan;
+use tile_it::{FloorPlan, Rotation};
 
 use crate::canvas::Canvas;
 
@@ -57,6 +57,15 @@ impl Workspace {
     /// Whether the plan differs from what was last saved.
     pub fn is_modified(&self) -> bool {
         !self.history.is_saved() || &self.plan != self.history.current()
+    }
+
+    /// Turn the whole plan, as one step of the history.
+    pub fn rotate(&mut self, rotation: Rotation) {
+        self.canvas.cancel();
+        self.plan.outline.rotate(rotation);
+        self.history.record(self.plan.clone());
+        // A room turned by a quarter may not fit the view it fitted.
+        self.canvas.zoom_to_fit();
     }
 
     pub fn can_undo(&self) -> bool {
@@ -244,6 +253,20 @@ mod tests {
         press_shortcut(&mut tested, UNDO);
         assert_eq!(plan(&tested), &FloorPlan::dummy());
         assert!(tested.query_by_label("Lock length").is_none());
+    }
+
+    #[test]
+    fn rotating_is_a_single_step() {
+        let mut tested = workspace();
+        tested.state_mut().workspace.rotate(Rotation::Clockwise);
+        tested.run();
+        let mut turned = FloorPlan::dummy();
+        turned.outline.rotate(Rotation::Clockwise);
+        assert_eq!(plan(&tested), &turned);
+        assert_eq!(steps(&tested), 1);
+
+        press_shortcut(&mut tested, UNDO);
+        assert_eq!(plan(&tested), &FloorPlan::dummy());
     }
 
     #[test]

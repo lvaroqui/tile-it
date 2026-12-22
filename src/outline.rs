@@ -70,6 +70,27 @@ pub enum Orientation {
     Vertical,
 }
 
+/// A turn of the whole outline, as seen on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rotation {
+    /// A quarter turn clockwise.
+    Clockwise,
+    /// A quarter turn counterclockwise.
+    Counterclockwise,
+    /// A half turn.
+    Half,
+}
+
+impl Orientation {
+    /// The orientation an edge gets by a quarter turn.
+    fn turned(self) -> Self {
+        match self {
+            Self::Horizontal => Self::Vertical,
+            Self::Vertical => Self::Horizontal,
+        }
+    }
+}
+
 impl Outline {
     /// An outline with fewer corners does not enclose a room.
     pub const MIN_CORNERS: usize = 3;
@@ -122,6 +143,43 @@ impl Outline {
         self.corners[(index + 1) % count].angle = None;
         self.corners.remove(index);
         true
+    }
+
+    /// Turn the outline around the center of its bounding box.
+    ///
+    /// The pins follow: a quarter turn makes the horizontal edges vertical and
+    /// the other way around, while lengths and angles are left as they are. A
+    /// solved outline is therefore still solved once turned.
+    ///
+    /// The center is rounded to the millimeter, so that corners on whole
+    /// millimeters stay on whole millimeters.
+    pub fn rotate(&mut self, rotation: Rotation) {
+        if self.corners.is_empty() {
+            return;
+        }
+        let positions = || self.corners.iter().map(|corner| corner.position);
+        let middle = |values: &mut dyn Iterator<Item = f64>| {
+            let (min, max) = values.fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), v| {
+                (min.min(v), max.max(v))
+            });
+            ((min + max) / 2.0).round()
+        };
+        let center_x = middle(&mut positions().map(|position| position.x));
+        let center_y = middle(&mut positions().map(|position| position.y));
+
+        for corner in &mut self.corners {
+            let (x, y) = (corner.position.x - center_x, corner.position.y - center_y);
+            // `y` grows downward, so clockwise on screen takes `x` to `y`.
+            let (x, y) = match rotation {
+                Rotation::Clockwise => (-y, x),
+                Rotation::Counterclockwise => (y, -x),
+                Rotation::Half => (-x, -y),
+            };
+            corner.position = Point::new(center_x + x, center_y + y);
+            if rotation != Rotation::Half {
+                corner.edge.orientation = corner.edge.orientation.map(Orientation::turned);
+            }
+        }
     }
 
     /// Position of a corner, with the index wrapping around the loop.
@@ -236,6 +294,107 @@ mod tests {
             };
         }
         outline
+    }
+
+    fn positions(outline: &Outline) -> Vec<(f64, f64)> {
+        let position = |corner: &Corner| (corner.position.x, corner.position.y);
+        outline.corners.iter().map(position).collect()
+    }
+
+    #[test]
+    fn a_quarter_turn_clockwise_takes_the_right_to_the_bottom() {
+        // 4000 wide and 3000 high, around (2000, 1500).
+        let mut outline = l_shape();
+        outline.rotate(Rotation::Clockwise);
+        assert_eq!(
+            positions(&outline),
+            [
+                (3500.0, -500.0),
+                (3500.0, 3500.0),
+                (1500.0, 3500.0),
+                (1500.0, 2000.0),
+                (500.0, 2000.0),
+                (500.0, -500.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn turns_add_up() {
+        let mut turned = pinned_l_shape();
+        turned.rotate(Rotation::Clockwise);
+        turned.rotate(Rotation::Clockwise);
+        let mut half = pinned_l_shape();
+        half.rotate(Rotation::Half);
+        assert_eq!(turned, half);
+
+        turned.rotate(Rotation::Clockwise);
+        let mut back = pinned_l_shape();
+        back.rotate(Rotation::Counterclockwise);
+        assert_eq!(turned, back);
+
+        turned.rotate(Rotation::Clockwise);
+        assert_eq!(turned, pinned_l_shape());
+    }
+
+    #[test]
+    fn a_quarter_turn_swaps_the_pinned_orientations() {
+        let mut outline = l_shape();
+        outline.corners[0].edge.orientation = Some(Orientation::Horizontal);
+        outline.corners[1].edge.orientation = Some(Orientation::Vertical);
+        outline.corners[1].edge.length = Some(2000.0);
+        outline.corners[3].angle = Some(270.0);
+        let pinned = outline.clone();
+
+        for rotation in [Rotation::Clockwise, Rotation::Counterclockwise] {
+            let mut outline = pinned.clone();
+            outline.rotate(rotation);
+            assert_eq!(
+                outline.corners[0].edge.orientation,
+                Some(Orientation::Vertical)
+            );
+            assert_eq!(
+                outline.corners[1].edge.orientation,
+                Some(Orientation::Horizontal)
+            );
+            assert_eq!(outline.corners[2].edge.orientation, None);
+            assert_eq!(outline.corners[1].edge.length, Some(2000.0));
+            assert_eq!(outline.corners[3].angle, Some(270.0));
+        }
+
+        let mut outline = pinned.clone();
+        outline.rotate(Rotation::Half);
+        assert_eq!(outline.corners[0].edge, pinned.corners[0].edge);
+        assert_eq!(outline.corners[1].edge, pinned.corners[1].edge);
+    }
+
+    #[test]
+    fn a_solved_outline_is_still_solved_once_turned() {
+        let mut outline = l_shape();
+        for (index, corner) in outline.corners.iter_mut().enumerate() {
+            corner.edge.orientation = Some(if index % 2 == 0 {
+                Orientation::Horizontal
+            } else {
+                Orientation::Vertical
+            });
+        }
+        outline.corners[0].edge.length = Some(4000.0);
+        outline.solve(&[]).unwrap();
+
+        for rotation in [
+            Rotation::Clockwise,
+            Rotation::Counterclockwise,
+            Rotation::Half,
+        ] {
+            let mut turned = outline.clone();
+            turned.rotate(rotation);
+            let mut solved = turned.clone();
+            solved.solve(&[]).unwrap();
+            for (solved, turned) in positions(&solved).into_iter().zip(positions(&turned)) {
+                assert_close(solved.0, turned.0);
+                assert_close(solved.1, turned.1);
+            }
+        }
     }
 
     #[test]

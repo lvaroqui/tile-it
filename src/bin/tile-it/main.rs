@@ -6,7 +6,7 @@ mod workspace;
 use std::path::PathBuf;
 
 use eframe::egui;
-use tile_it::FloorPlan;
+use tile_it::{FloorPlan, Rotation};
 
 use crate::workspace::{REDO, UNDO, Workspace};
 
@@ -131,6 +131,19 @@ impl App {
                 if button(ui, "Redo", &REDO, self.workspace.can_redo()) {
                     self.workspace.redo();
                 }
+                ui.separator();
+                ui.menu_button("Rotate", |ui| {
+                    let rotations = [
+                        ("90° Clockwise", Rotation::Clockwise),
+                        ("90° Counterclockwise", Rotation::Counterclockwise),
+                        ("180°", Rotation::Half),
+                    ];
+                    for (name, rotation) in rotations {
+                        if ui.button(name).clicked() {
+                            self.workspace.rotate(rotation);
+                        }
+                    }
+                });
             });
             ui.menu_button("View", |ui| {
                 if ui.button("Zoom to Fit").clicked() {
