@@ -23,8 +23,8 @@ impl Point {
 /// to the first corner, so an outline is always closed.
 ///
 /// The positions of the corners are the current geometry. The pins on corners
-/// and edges are what the user wants to hold: nothing here guarantees that
-/// the positions satisfy them.
+/// and edges are what the user wants to hold: the positions only satisfy them
+/// once [solved](Outline::solve).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Outline {
     pub corners: Vec<Corner>,
@@ -163,7 +163,7 @@ impl Outline {
     }
 
     /// Area by the shoelace formula, whose sign gives the winding of the loop.
-    fn signed_area(&self) -> f64 {
+    pub(crate) fn signed_area(&self) -> f64 {
         let doubled: f64 = (0..self.corners.len())
             .map(|index| {
                 let (start, end) = (self.position(index), self.position(index + 1));

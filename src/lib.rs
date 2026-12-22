@@ -6,9 +6,11 @@ use serde::{Deserialize, Serialize};
 
 pub mod legacy;
 mod outline;
+mod solver;
 mod versioned;
 
 pub use outline::{Corner, Edge, Orientation, Outline, Point};
+pub use solver::Conflict;
 pub use versioned::VersionedFloorPlan;
 
 #[derive(Debug, thiserror::Error)]

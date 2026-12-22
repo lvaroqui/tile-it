@@ -28,6 +28,12 @@ const GRID_MAJOR: egui::Color32 = egui::Color32::from_gray(50);
 const OUTLINE: egui::Color32 = egui::Color32::from_gray(215);
 const LABEL: egui::Color32 = egui::Color32::from_gray(170);
 const HIGHLIGHT: egui::Color32 = egui::Color32::from_rgb(90, 170, 255);
+/// Color of the outline when its pins are in conflict.
+const CONFLICT: egui::Color32 = egui::Color32::from_rgb(235, 85, 85);
+
+const EDGE_WIDTH: f32 = 2.0;
+/// Width of an edge whose length and direction are both set by the pins.
+const CONSTRAINED_EDGE_WIDTH: f32 = 4.0;
 
 #[derive(Default)]
 pub struct Canvas {
@@ -39,6 +45,9 @@ pub struct Canvas {
     /// Corner just inserted, following the pointer until the button that
     /// inserted it is released.
     inserted_corner: Option<usize>,
+    /// Corner moved by the pointer on this frame, which the solver moves the
+    /// other corners around.
+    held_corner: Option<usize>,
 }
 
 /// Whether the view follows the outline or the user.
@@ -148,6 +157,7 @@ impl Canvas {
             self.view = View::fit(outline, canvas.size());
             self.fit = Fit::Fitted(canvas.size());
         }
+        self.held_corner = None;
         let insertion_preview = self.insert_corners(ui, &response, outline, canvas);
         // The drag that follows an insertion moves the new corner.
         if self.inserted_corner.is_none() {
@@ -160,6 +170,14 @@ impl Canvas {
         let active_corner = self
             .edit_corners(ui, outline, view, canvas)
             .or(self.inserted_corner);
+
+        // On a conflict the outline is left as edited, pins not holding.
+        let conflict = outline.solve(self.held_corner).is_err();
+        let constrained_edges = match conflict {
+            true => Vec::new(),
+            false => outline.constrained_edges(),
+        };
+        let outline_color = if conflict { CONFLICT } else { OUTLINE };
 
         let painter = ui.painter_at(canvas);
         painter.rect_filled(canvas, 0.0, BACKGROUND);
@@ -179,8 +197,12 @@ impl Canvas {
         };
         // Each edge is its own segment: joined as a path, two edges meeting at
         // a sharp angle would get a miter reaching far beyond their corner.
-        for (&start, &end) in edges() {
-            painter.line_segment([start, end], (2.0, OUTLINE));
+        for (index, (&start, &end)) in edges().enumerate() {
+            let width = match constrained_edges.get(index) {
+                Some(true) => CONSTRAINED_EDGE_WIDTH,
+                _ => EDGE_WIDTH,
+            };
+            painter.line_segment([start, end], (width, outline_color));
         }
         for (index, (&start, &end)) in edges().enumerate() {
             let middle = start + (end - start) / 2.0;
@@ -192,7 +214,7 @@ impl Canvas {
             if active_corner == Some(index) {
                 painter.circle_filled(corner, CORNER_RADIUS + 2.0, HIGHLIGHT);
             } else {
-                painter.circle_filled(corner, CORNER_RADIUS, OUTLINE);
+                painter.circle_filled(corner, CORNER_RADIUS, outline_color);
             }
         }
         if let Some(preview) = insertion_preview {
@@ -227,6 +249,7 @@ impl Canvas {
                 Some(corner) if down => {
                     if let Some(pointer) = pointer {
                         corner.position = snapped(view, pointer + self.grab_offset, canvas);
+                        self.held_corner = Some(index);
                     }
                     ui.set_cursor_icon(egui::CursorIcon::Grabbing);
                 }
@@ -320,6 +343,7 @@ impl Canvas {
                 && let Some(pointer) = response.interact_pointer_pos()
             {
                 corner.position = snapped(view, pointer + self.grab_offset, canvas);
+                self.held_corner = Some(index);
                 ui.set_cursor_icon(egui::CursorIcon::Grabbing);
                 active_corner = Some(index);
             } else if response.hovered() {
