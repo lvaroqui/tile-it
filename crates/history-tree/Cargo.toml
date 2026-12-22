@@ -1,0 +1,5 @@
+[package]
+name = "history-tree"
+version = "0.1.0"
+edition = "2024"
+description = "An undo history that keeps every state reached, as a tree"

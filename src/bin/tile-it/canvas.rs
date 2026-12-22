@@ -268,6 +268,14 @@ impl Canvas {
         self.fit = Fit::Pending;
     }
 
+    /// Drop what is being done on the outline, which is about to be replaced.
+    pub fn cancel(&mut self) {
+        self.editor = None;
+        self.menu = None;
+        self.dragged_edge = None;
+        self.inserted_corner = None;
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, outline: &mut Outline) {
         let (canvas, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
@@ -548,7 +556,10 @@ impl Canvas {
             return;
         }
         self.editor = None;
-        // The pins changed after the outline was solved and drawn.
+        // The pins changed after the outline was solved and drawn. It is solved
+        // again at once for the edit to be whole by the end of the frame, a
+        // conflict being found on the next one.
+        let _ = outline.solve(&[]);
         ui.ctx().request_repaint();
     }
 
@@ -1068,6 +1079,32 @@ fn menu(ui: &mut egui::Ui, outline: &mut Outline, hit: Hit) -> Option<Pin> {
     None
 }
 
+/// Where to find things on screen, for the tests driving the canvas.
+#[cfg(test)]
+impl Canvas {
+    /// `rect`: where the canvas is on screen.
+    pub fn corner_on_screen(
+        &self,
+        outline: &Outline,
+        rect: egui::Rect,
+        index: usize,
+    ) -> egui::Pos2 {
+        self.view.to_screen(outline.corners[index].position, rect)
+    }
+
+    /// A point of an edge away from its label.
+    pub fn point_on_edge(&self, outline: &Outline, rect: egui::Rect, index: usize) -> egui::Pos2 {
+        let start = self.corner_on_screen(outline, rect, index);
+        let end = self.corner_on_screen(outline, rect, (index + 1) % outline.corners.len());
+        start + (end - start) * 0.2
+    }
+
+    /// The center of the label of an edge, as of the last frame.
+    pub fn edge_label_on_screen(&self, index: usize) -> egui::Pos2 {
+        self.edge_labels[index].center()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use egui_kittest::Harness;
@@ -1075,6 +1112,7 @@ mod tests {
     use tile_it::FloorPlan;
 
     use super::*;
+    use crate::testing::*;
 
     /// A canvas on the dummy floor plan, and where it is on screen.
     struct State {
@@ -1091,80 +1129,24 @@ mod tests {
             outline: FloorPlan::dummy().outline,
             rect: egui::Rect::NOTHING,
         };
-        let mut tested = Harness::builder()
-            // The field of the editor has no name.
-            .with_accessibility_check(false)
-            // Short enough for two clicks in a row to make a double click.
-            .with_step_dt(1.0 / 60.0)
-            // A tooltip takes a few frames to settle.
-            .with_max_steps(20)
-            .with_size(egui::vec2(900.0, 700.0))
-            .build_ui_state(
-                |ui, state: &mut State| {
-                    state.rect = ui.available_rect_before_wrap();
-                    state.canvas.ui(ui, &mut state.outline);
-                },
-                state,
-            );
-        tested.run();
-        tested
-    }
-
-    fn click(tested: &mut Tested, pos: egui::Pos2, button: egui::PointerButton) {
-        tested.event(egui::Event::PointerMoved(pos));
-        for pressed in [true, false] {
-            tested.event(egui::Event::PointerButton {
-                pos,
-                button,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            });
-            tested.step();
-        }
-    }
-
-    fn double_click(tested: &mut Tested, pos: egui::Pos2) {
-        // Long enough after an earlier click not to count with it.
-        tested.run_steps(40);
-        click(tested, pos, egui::PointerButton::Primary);
-        click(tested, pos, egui::PointerButton::Primary);
-        tested.run();
-    }
-
-    fn right_click(tested: &mut Tested, pos: egui::Pos2) {
-        click(tested, pos, egui::PointerButton::Secondary);
-        tested.run();
-    }
-
-    fn choose(tested: &mut Tested, entry: &str) {
-        tested.get_by_label_contains(entry).click();
-        tested.run();
-    }
-
-    fn type_text(tested: &mut Tested, text: &str) {
-        tested.event(egui::Event::Text(text.to_owned()));
-        tested.run();
-    }
-
-    fn press_key(tested: &mut Tested, key: egui::Key) {
-        tested.key_press(key);
-        tested.run();
+        harness(state, |ui, state| {
+            state.rect = ui.available_rect_before_wrap();
+            state.canvas.ui(ui, &mut state.outline);
+        })
     }
 
     fn corner(tested: &Tested, index: usize) -> egui::Pos2 {
         let state = tested.state();
-        (state.canvas.view).to_screen(state.outline.corners[index].position, state.rect)
+        (state.canvas).corner_on_screen(&state.outline, state.rect, index)
     }
 
-    /// A point of an edge away from its label.
     fn on_edge(tested: &Tested, index: usize) -> egui::Pos2 {
-        let corners = tested.state().outline.corners.len();
-        let (start, end) = (corner(tested, index), corner(tested, (index + 1) % corners));
-        start + (end - start) * 0.2
+        let state = tested.state();
+        (state.canvas).point_on_edge(&state.outline, state.rect, index)
     }
 
     fn edge_label(tested: &Tested, index: usize) -> egui::Pos2 {
-        tested.state().canvas.edge_labels[index].center()
+        tested.state().canvas.edge_label_on_screen(index)
     }
 
     fn angle_label(tested: &Tested, corner: usize) -> egui::Pos2 {
@@ -1375,26 +1357,6 @@ mod tests {
         right_click(&mut tested, at);
         assert!(tested.query_by_label_contains("Lock length").is_none());
         assert!(tested.query_by_label("Free").is_none());
-    }
-
-    /// Press the primary button at `from`, move to `to` and release it.
-    fn drag(tested: &mut Tested, from: egui::Pos2, to: egui::Pos2) {
-        let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        tested.event(egui::Event::PointerMoved(from));
-        tested.event(button(from, true));
-        tested.step();
-        for step in 1..=4 {
-            let pos = from + (to - from) * (step as f32 / 4.0);
-            tested.event(egui::Event::PointerMoved(pos));
-            tested.step();
-        }
-        tested.event(button(to, false));
-        tested.run();
     }
 
     #[test]

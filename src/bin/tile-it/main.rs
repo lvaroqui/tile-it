@@ -1,11 +1,14 @@
 mod canvas;
+#[cfg(test)]
+mod testing;
+mod workspace;
 
 use std::path::PathBuf;
 
 use eframe::egui;
 use tile_it::FloorPlan;
 
-use crate::canvas::Canvas;
+use crate::workspace::{REDO, UNDO, Workspace};
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -21,8 +24,7 @@ fn main() -> eframe::Result {
 
 #[derive(Default)]
 struct App {
-    plan: FloorPlan,
-    canvas: Canvas,
+    workspace: Workspace,
     /// File the plan was last saved to or loaded from.
     path: Option<PathBuf>,
     /// Outcome of the last file operation, shown in the status bar.
@@ -50,8 +52,7 @@ impl App {
     }
 
     fn new_plan(&mut self) {
-        self.plan = FloorPlan::dummy();
-        self.canvas.zoom_to_fit();
+        self.workspace = Workspace::new(FloorPlan::dummy(), false);
         self.path = None;
         self.status.clear();
     }
@@ -65,8 +66,7 @@ impl App {
     fn load_from(&mut self, path: PathBuf) {
         match FloorPlan::load(&path) {
             Ok(plan) => {
-                self.plan = plan;
-                self.canvas.zoom_to_fit();
+                self.workspace = Workspace::new(plan, true);
                 self.status = format!("Loaded {}", path.display());
                 self.path = Some(path);
             }
@@ -89,8 +89,9 @@ impl App {
     }
 
     fn save_to(&mut self, path: PathBuf) {
-        match self.plan.save(&path) {
+        match self.workspace.plan().save(&path) {
             Ok(()) => {
+                self.workspace.mark_saved();
                 self.status = format!("Saved {}", path.display());
                 self.path = Some(path);
             }
@@ -118,9 +119,22 @@ impl App {
                     ui.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
+            ui.menu_button("Edit", |ui| {
+                let button = |ui: &mut egui::Ui, name: &str, shortcut, enabled| {
+                    let shortcut = ui.ctx().format_shortcut(shortcut);
+                    ui.add_enabled(enabled, egui::Button::new(name).shortcut_text(shortcut))
+                        .clicked()
+                };
+                if button(ui, "Undo", &UNDO, self.workspace.can_undo()) {
+                    self.workspace.undo();
+                }
+                if button(ui, "Redo", &REDO, self.workspace.can_redo()) {
+                    self.workspace.redo();
+                }
+            });
             ui.menu_button("View", |ui| {
                 if ui.button("Zoom to Fit").clicked() {
-                    self.canvas.zoom_to_fit();
+                    self.workspace.zoom_to_fit();
                 }
             });
         });
@@ -132,6 +146,9 @@ impl App {
                 Some(path) => ui.label(path.display().to_string()),
                 None => ui.weak("Unsaved"),
             };
+            if self.path.is_some() && self.workspace.is_modified() {
+                ui.weak("(modified)");
+            }
             if !self.status.is_empty() {
                 ui.separator();
                 ui.label(&self.status);
@@ -150,7 +167,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui));
-        egui::CentralPanel::no_frame().show(ui, |ui| self.canvas.ui(ui, &mut self.plan.outline));
+        egui::CentralPanel::no_frame().show(ui, |ui| self.workspace.ui(ui));
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
