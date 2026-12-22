@@ -1463,11 +1463,13 @@ mod tests {
     #[test]
     fn a_label_needs_an_edge_longer_than_itself() {
         let size = egui::vec2(100.0, 20.0);
-        assert!(label_fits(egui::vec2(130.0, 0.0), size));
-        assert!(!label_fits(egui::vec2(110.0, 0.0), size));
+        let needed = 100.0 + 2.0 * LABEL_END_GAP;
+        assert!(label_fits(egui::vec2(needed + 1.0, 0.0), size));
+        assert!(!label_fits(egui::vec2(needed - 1.0, 0.0), size));
         // Across a vertical edge, only the height of the label counts.
-        assert!(label_fits(egui::vec2(0.0, -50.0), size));
-        assert!(!label_fits(egui::vec2(0.0, 30.0), size));
+        let needed = 20.0 + 2.0 * LABEL_END_GAP;
+        assert!(label_fits(egui::vec2(0.0, -needed - 1.0), size));
+        assert!(!label_fits(egui::vec2(0.0, needed - 1.0), size));
         // A slanted edge is crossed over the shortest way.
         assert!(label_fits(egui::vec2(60.0, 60.0), size));
         assert!(!label_fits(egui::vec2(20.0, 20.0), size));
