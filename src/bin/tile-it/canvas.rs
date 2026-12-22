@@ -1,7 +1,7 @@
 //! The canvas the outline of the room is drawn and edited on.
 
 use eframe::egui;
-use tile_it::{Outline, Point};
+use tile_it::{Edge, Outline, Pin, Point};
 
 /// Space kept free around the outline when fitting it to the canvas.
 const MARGIN: f32 = 48.0;
@@ -28,7 +28,7 @@ const GRID_MAJOR: egui::Color32 = egui::Color32::from_gray(50);
 const OUTLINE: egui::Color32 = egui::Color32::from_gray(215);
 const LABEL: egui::Color32 = egui::Color32::from_gray(170);
 const HIGHLIGHT: egui::Color32 = egui::Color32::from_rgb(90, 170, 255);
-/// Color of the outline when its pins are in conflict.
+/// Color of the corners and edges whose pins are in conflict.
 const CONFLICT: egui::Color32 = egui::Color32::from_rgb(235, 85, 85);
 
 const EDGE_WIDTH: f32 = 2.0;
@@ -48,6 +48,44 @@ pub struct Canvas {
     /// Corner moved by the pointer on this frame, which the solver moves the
     /// other corners around.
     held_corner: Option<usize>,
+    /// The pins in conflict, kept from a frame to the next as long as the
+    /// pins do not change: they take long to find.
+    conflict: Option<Conflict>,
+}
+
+/// The pins of an outline in conflict.
+struct Conflict {
+    /// The pins of the outline this was found for, by corner.
+    pins: Vec<(Option<f64>, Edge)>,
+    conflicting: Vec<Pin>,
+}
+
+impl Conflict {
+    fn pins_of(outline: &Outline) -> Vec<(Option<f64>, Edge)> {
+        (outline.corners.iter())
+            .map(|corner| (corner.angle, corner.edge.clone()))
+            .collect()
+    }
+
+    fn of(outline: &Outline) -> Self {
+        Self {
+            pins: Self::pins_of(outline),
+            conflicting: outline.conflicting_pins(),
+        }
+    }
+
+    /// Whether to draw a corner as in conflict.
+    fn has_corner(&self, index: usize) -> bool {
+        // Pins that conflict but cannot be told apart all show.
+        self.conflicting.is_empty() || self.conflicting.contains(&Pin::Angle(index))
+    }
+
+    /// Whether to draw an edge as in conflict.
+    fn has_edge(&self, index: usize) -> bool {
+        self.conflicting.is_empty()
+            || self.conflicting.contains(&Pin::Length(index))
+            || self.conflicting.contains(&Pin::Orientation(index))
+    }
 }
 
 /// Whether the view follows the outline or the user.
@@ -172,12 +210,18 @@ impl Canvas {
             .or(self.inserted_corner);
 
         // On a conflict the outline is left as edited, pins not holding.
-        let conflict = outline.solve(self.held_corner).is_err();
+        if outline.solve(self.held_corner).is_ok() {
+            self.conflict = None;
+        } else if (self.conflict.as_ref())
+            .is_none_or(|conflict| conflict.pins != Conflict::pins_of(outline))
+        {
+            self.conflict = Some(Conflict::of(outline));
+        }
+        let conflict = self.conflict.as_ref();
         let constrained_edges = match conflict {
-            true => Vec::new(),
-            false => outline.constrained_edges(),
+            Some(_) => Vec::new(),
+            None => outline.constrained_edges(),
         };
-        let outline_color = if conflict { CONFLICT } else { OUTLINE };
 
         let painter = ui.painter_at(canvas);
         painter.rect_filled(canvas, 0.0, BACKGROUND);
@@ -202,7 +246,11 @@ impl Canvas {
                 Some(true) => CONSTRAINED_EDGE_WIDTH,
                 _ => EDGE_WIDTH,
             };
-            painter.line_segment([start, end], (width, outline_color));
+            let color = match conflict {
+                Some(conflict) if conflict.has_edge(index) => CONFLICT,
+                _ => OUTLINE,
+            };
+            painter.line_segment([start, end], (width, color));
         }
         for (index, (&start, &end)) in edges().enumerate() {
             let middle = start + (end - start) / 2.0;
@@ -213,8 +261,10 @@ impl Canvas {
         for (index, &corner) in on_screen.iter().enumerate() {
             if active_corner == Some(index) {
                 painter.circle_filled(corner, CORNER_RADIUS + 2.0, HIGHLIGHT);
+            } else if conflict.is_some_and(|conflict| conflict.has_corner(index)) {
+                painter.circle_filled(corner, CORNER_RADIUS + 2.0, CONFLICT);
             } else {
-                painter.circle_filled(corner, CORNER_RADIUS, outline_color);
+                painter.circle_filled(corner, CORNER_RADIUS, OUTLINE);
             }
         }
         if let Some(preview) = insertion_preview {

@@ -10,7 +10,7 @@ mod solver;
 mod versioned;
 
 pub use outline::{Corner, Edge, Orientation, Outline, Point};
-pub use solver::Conflict;
+pub use solver::{Conflict, Pin};
 pub use versioned::VersionedFloorPlan;
 
 #[derive(Debug, thiserror::Error)]

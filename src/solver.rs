@@ -17,6 +17,12 @@ const INITIAL_DAMPING: f64 = 1e-3;
 const DAMPING_RANGE: (f64, f64) = (1e-12, 1e12);
 /// How much a held corner moves compared to the others for a same effect.
 const HELD_WEIGHT: f64 = 0.05;
+/// How many times a failed solve is tried again from a shaken start.
+const SHAKEN_RETRIES: usize = 2;
+/// How far a retry shakes each coordinate, as a part of the mean edge length.
+const SHAKE: f64 = 0.01;
+/// An edge shrunk to less than this part of its length has collapsed.
+const COLLAPSE: f64 = 1e-3;
 
 /// Relative eigenvalue under which a direction is left free by the pins.
 const FREE_EIGENVALUE: f64 = 1e-10;
@@ -32,8 +38,20 @@ const FREE_ROTATION_TOLERANCE: f64 = 1e-9;
 #[error("the pins of the outline are in conflict")]
 pub struct Conflict;
 
+/// A pin of an outline, by the index of the corner or of the edge it is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pin {
+    /// [`Corner::angle`](crate::Corner::angle).
+    Angle(usize),
+    /// [`Edge::length`](crate::Edge::length).
+    Length(usize),
+    /// [`Edge::orientation`](crate::Edge::orientation).
+    Orientation(usize),
+}
+
 /// A pin as an equation over the corners it involves, given by their indices.
-enum Pin {
+#[derive(Clone, Copy)]
+enum Equation {
     Length {
         start: usize,
         end: usize,
@@ -52,13 +70,31 @@ enum Pin {
     },
 }
 
+impl Equation {
+    fn pin(self) -> Pin {
+        match self {
+            Self::Length { start, .. } => Pin::Length(start),
+            Self::Orientation { start, .. } => Pin::Orientation(start),
+            Self::Angle { corner, .. } => Pin::Angle(corner),
+        }
+    }
+}
+
 /// The pins of an outline, with what stays constant while solving them.
 struct System {
-    pins: Vec<Pin>,
+    equations: Vec<Equation>,
     /// Sign telling which side of the path is inside the room.
     winding: f64,
     /// Length an angle is multiplied by to compare to the other residuals.
     angle_scale: f64,
+}
+
+/// Direction of an edge of this orientation, in radians.
+fn pinned_direction(orientation: Orientation) -> f64 {
+    match orientation {
+        Orientation::Horizontal => 0.0,
+        Orientation::Vertical => std::f64::consts::FRAC_PI_2,
+    }
 }
 
 /// The coordinates of the corners: `x` then `y` of each, in order.
@@ -79,18 +115,18 @@ fn point(coordinates: &Coordinates, index: usize) -> Point {
 impl System {
     fn new(outline: &Outline) -> Self {
         let count = outline.corners.len();
-        let mut pins = Vec::new();
+        let mut equations = Vec::new();
         for (index, corner) in outline.corners.iter().enumerate() {
             let (previous, next) = ((index + count - 1) % count, (index + 1) % count);
             // Two corners are needed for an edge, and three for an angle.
             if count >= 2 {
                 if let Some(length) = corner.edge.length {
                     let (start, end) = (index, next);
-                    pins.push(Pin::Length { start, end, length });
+                    equations.push(Equation::Length { start, end, length });
                 }
                 if let Some(orientation) = corner.edge.orientation {
                     let (start, end) = (index, next);
-                    pins.push(Pin::Orientation {
+                    equations.push(Equation::Orientation {
                         start,
                         end,
                         orientation,
@@ -100,7 +136,7 @@ impl System {
             if count >= 3
                 && let Some(degrees) = corner.angle
             {
-                pins.push(Pin::Angle {
+                equations.push(Equation::Angle {
                     previous,
                     corner: index,
                     next,
@@ -112,7 +148,7 @@ impl System {
         let perimeter: f64 = (0..count).map(|index| outline.edge_length(index)).sum();
         let mean_edge_length = perimeter / count as f64;
         Self {
-            pins,
+            equations,
             winding: outline.signed_area().signum(),
             angle_scale: if mean_edge_length > 0.0 {
                 mean_edge_length
@@ -125,21 +161,29 @@ impl System {
     fn residuals(&self, coordinates: &Coordinates) -> DVector<f64> {
         let at = |index| point(coordinates, index);
         DVector::from_iterator(
-            self.pins.len(),
-            self.pins.iter().map(|pin| match *pin {
-                Pin::Length { start, end, length } => {
+            self.equations.len(),
+            self.equations.iter().map(|pin| match *pin {
+                Equation::Length { start, end, length } => {
                     let (start, end) = (at(start), at(end));
                     (end.x - start.x).hypot(end.y - start.y) - length
                 }
-                Pin::Orientation {
+                Equation::Orientation {
                     start,
                     end,
                     orientation,
-                } => match orientation {
-                    Orientation::Horizontal => at(end).y - at(start).y,
-                    Orientation::Vertical => at(end).x - at(start).x,
-                },
-                Pin::Angle {
+                } => {
+                    // How far the edge has to turn, and not how far its ends
+                    // are from being level: closing that distance would
+                    // rather flatten an edge far from its orientation than
+                    // turn it.
+                    let (start, end) = (at(start), at(end));
+                    let direction = (end.y - start.y).atan2(end.x - start.x);
+                    let error = direction - pinned_direction(orientation);
+                    // Either way along the orientation is as good.
+                    let half_turn = std::f64::consts::PI;
+                    (error - half_turn * (error / half_turn).round()) * self.angle_scale
+                }
+                Equation::Angle {
                     previous,
                     corner,
                     next,
@@ -158,18 +202,117 @@ impl System {
         )
     }
 
+    /// The same system, keeping only some of its pins.
+    fn with(&self, equations: Vec<Equation>) -> Self {
+        Self { equations, ..*self }
+    }
+
+    /// Move `start` to where every pin holds, as little as possible given the
+    /// `weights`: how much each coordinate moves compared to the others for a
+    /// same effect.
+    fn solve(&self, start: Coordinates, weights: &DVector<f64>) -> Result<Coordinates, Conflict> {
+        // The descent stays stuck on a start from which no small move helps,
+        // as on a symmetric one where moving either way is as good: when it
+        // fails, it is tried again from a start shaken out of such a spot.
+        (0..=SHAKEN_RETRIES)
+            .filter_map(|attempt| {
+                let shaken = start.map_with_location(|index, _, coordinate| {
+                    let noise = ((index * attempt) as f64 * 12.9898).sin();
+                    coordinate + noise * SHAKE * self.angle_scale
+                });
+                self.descend(shaken, weights).ok()
+            })
+            .find(|solved| !self.collapses(&start, solved))
+            .ok_or(Conflict)
+    }
+
+    /// Whether an edge all but disappears from `start` to `solved`.
+    ///
+    /// Pins that cannot hold may still be solved by shrinking an edge to
+    /// nothing, the pins on it then holding whatever they are: that is no
+    /// solution.
+    fn collapses(&self, start: &Coordinates, solved: &Coordinates) -> bool {
+        let count = start.len() / 2;
+        let length = |coordinates: &Coordinates, index: usize| {
+            let (start, end) = (
+                point(coordinates, index),
+                point(coordinates, (index + 1) % count),
+            );
+            (end.x - start.x).hypot(end.y - start.y)
+        };
+        (0..count).any(|index| length(solved, index) < COLLAPSE * length(start, index))
+    }
+
+    /// Move `coordinates` down the error of the pins until they hold.
+    fn descend(
+        &self,
+        mut coordinates: Coordinates,
+        weights: &DVector<f64>,
+    ) -> Result<Coordinates, Conflict> {
+        // Levenberg-Marquardt: each step solves the pins as if they were
+        // linear, damped to stay where that holds. Among the steps solving
+        // them, the damping picks the smallest one.
+        let mut residuals = self.residuals(&coordinates);
+        let mut cost = residuals.norm_squared();
+        let mut damping = INITIAL_DAMPING;
+        for _ in 0..MAX_ITERATIONS {
+            if residuals.amax() <= TOLERANCE {
+                break;
+            }
+            let mut jacobian = self.jacobian(&coordinates);
+            for (mut column, &weight) in jacobian.column_iter_mut().zip(weights.iter()) {
+                column *= weight;
+            }
+            let gradient = jacobian.transpose() * &residuals;
+            let normal = jacobian.transpose() * &jacobian;
+
+            let mut improved = false;
+            while damping <= DAMPING_RANGE.1 {
+                let mut damped = normal.clone();
+                for index in 0..damped.nrows() {
+                    damped[(index, index)] += damping;
+                }
+                if let Some(cholesky) = damped.cholesky() {
+                    let step = cholesky.solve(&(-&gradient)).component_mul(weights);
+                    let candidate = &coordinates + step;
+                    let candidate_residuals = self.residuals(&candidate);
+                    let candidate_cost = candidate_residuals.norm_squared();
+                    if candidate_cost < cost {
+                        coordinates = candidate;
+                        residuals = candidate_residuals;
+                        cost = candidate_cost;
+                        damping = (damping / 3.0).max(DAMPING_RANGE.0);
+                        improved = true;
+                        break;
+                    }
+                }
+                damping *= 4.0;
+            }
+            if !improved {
+                break;
+            }
+        }
+
+        // A residual that is not a number is not solved either.
+        let solved = residuals.amax() <= CONFLICT_TOLERANCE;
+        if !solved {
+            return Err(Conflict);
+        }
+        Ok(coordinates)
+    }
+
     /// The derivatives of the residuals, one row per pin and one column per
     /// coordinate.
     fn jacobian(&self, coordinates: &Coordinates) -> DMatrix<f64> {
         let at = |index| point(coordinates, index);
-        let mut jacobian = DMatrix::zeros(self.pins.len(), coordinates.len());
-        for (row, pin) in self.pins.iter().enumerate() {
+        let mut jacobian = DMatrix::zeros(self.equations.len(), coordinates.len());
+        for (row, pin) in self.equations.iter().enumerate() {
             let mut add = |index: usize, x: f64, y: f64| {
                 jacobian[(row, 2 * index)] += x;
                 jacobian[(row, 2 * index + 1)] += y;
             };
             match *pin {
-                Pin::Length { start, end, .. } => {
+                Equation::Length { start, end, .. } => {
                     let (dx, dy) = (at(end).x - at(start).x, at(end).y - at(start).y);
                     let length = dx.hypot(dy);
                     // A zero-length edge has no direction to grow along.
@@ -178,19 +321,17 @@ impl System {
                         add(start, -dx / length, -dy / length);
                     }
                 }
-                Pin::Orientation {
-                    start,
-                    end,
-                    orientation,
-                } => {
-                    let (x, y) = match orientation {
-                        Orientation::Horizontal => (0.0, 1.0),
-                        Orientation::Vertical => (1.0, 0.0),
-                    };
-                    add(end, x, y);
-                    add(start, -x, -y);
+                Equation::Orientation { start, end, .. } => {
+                    let (dx, dy) = (at(end).x - at(start).x, at(end).y - at(start).y);
+                    let squared_length = dx * dx + dy * dy;
+                    // A zero-length edge has no direction to turn.
+                    if squared_length > 0.0 {
+                        let factor = self.angle_scale / squared_length;
+                        add(end, -dy * factor, dx * factor);
+                        add(start, dy * factor, -dx * factor);
+                    }
                 }
-                Pin::Angle {
+                Equation::Angle {
                     previous,
                     corner,
                     next,
@@ -229,70 +370,74 @@ impl Outline {
     /// On a [`Conflict`], the outline is left as it is.
     pub fn solve(&mut self, held: Option<usize>) -> Result<(), Conflict> {
         let system = System::new(self);
-        if system.pins.is_empty() {
+        if system.equations.is_empty() {
             return Ok(());
         }
 
-        let mut coordinates = coordinates(self);
+        let coordinates = coordinates(self);
         let mut weights = DVector::from_element(coordinates.len(), 1.0);
         if let Some(held) = held.filter(|&held| held < self.corners.len()) {
             weights[2 * held] = HELD_WEIGHT;
             weights[2 * held + 1] = HELD_WEIGHT;
         }
 
-        // Levenberg-Marquardt: each step solves the pins as if they were
-        // linear, damped to stay where that holds. Among the steps solving
-        // them, the damping picks the smallest one.
-        let mut residuals = system.residuals(&coordinates);
-        let mut cost = residuals.norm_squared();
-        let mut damping = INITIAL_DAMPING;
-        for _ in 0..MAX_ITERATIONS {
-            if residuals.amax() <= TOLERANCE {
-                break;
-            }
-            let mut jacobian = system.jacobian(&coordinates);
-            for (mut column, &weight) in jacobian.column_iter_mut().zip(weights.iter()) {
-                column *= weight;
-            }
-            let gradient = jacobian.transpose() * &residuals;
-            let normal = jacobian.transpose() * &jacobian;
-
-            let mut improved = false;
-            while damping <= DAMPING_RANGE.1 {
-                let mut damped = normal.clone();
-                for index in 0..damped.nrows() {
-                    damped[(index, index)] += damping;
-                }
-                if let Some(cholesky) = damped.cholesky() {
-                    let step = cholesky.solve(&(-&gradient)).component_mul(&weights);
-                    let candidate = &coordinates + step;
-                    let candidate_residuals = system.residuals(&candidate);
-                    let candidate_cost = candidate_residuals.norm_squared();
-                    if candidate_cost < cost {
-                        coordinates = candidate;
-                        residuals = candidate_residuals;
-                        cost = candidate_cost;
-                        damping = (damping / 3.0).max(DAMPING_RANGE.0);
-                        improved = true;
-                        break;
-                    }
-                }
-                damping *= 4.0;
-            }
-            if !improved {
-                break;
-            }
-        }
-
-        // A residual that is not a number is not solved either.
-        let solved = residuals.amax() <= CONFLICT_TOLERANCE;
-        if !solved {
-            return Err(Conflict);
-        }
+        let coordinates = system.solve(coordinates, &weights)?;
         for (index, corner) in self.corners.iter_mut().enumerate() {
             corner.position = point(&coordinates, index);
         }
         Ok(())
+    }
+
+    /// The pins that take part in a conflict, none when the pins can all hold.
+    ///
+    /// A pin takes part in a conflict when the conflict goes away without it.
+    /// A pin that another one repeats is thus not found, as the other one
+    /// still stands in for it once it is removed.
+    ///
+    /// This does not depend on where the corners are, only on the pins. It
+    /// takes many solves, so it is not to be called on each frame.
+    pub fn conflicting_pins(&self) -> Vec<Pin> {
+        let system = System::new(self);
+        let weights = DVector::from_element(2 * self.corners.len(), 1.0);
+
+        // With several conflicts at once, removing a single pin never makes
+        // all of them go away. So first set aside the pins that cannot hold
+        // with the ones before them: this leaves one pin aside per conflict,
+        // and pins that all hold together.
+        let mut coordinates = coordinates(self);
+        let mut holding = Vec::new();
+        let mut set_aside = Vec::new();
+        for &equation in &system.equations {
+            let mut candidates = holding.clone();
+            candidates.push(equation);
+            match system.with(candidates).solve(coordinates.clone(), &weights) {
+                Ok(solved) => {
+                    coordinates = solved;
+                    holding.push(equation);
+                }
+                Err(Conflict) => set_aside.push(equation),
+            }
+        }
+
+        // Then each pin set aside is alone in conflict with the ones holding:
+        // the ones it is in conflict with are those it can hold without.
+        let mut conflicting = vec![false; holding.len()];
+        for &equation in &set_aside {
+            for removed in 0..holding.len() {
+                let mut candidates = holding.clone();
+                candidates[removed] = equation;
+                let solved = system.with(candidates).solve(coordinates.clone(), &weights);
+                conflicting[removed] |= solved.is_ok();
+            }
+        }
+
+        let conflicting = (holding.iter().zip(conflicting))
+            .filter(|&(_, conflicting)| conflicting)
+            .map(|(equation, _)| equation);
+        conflicting
+            .chain(&set_aside)
+            .map(|equation| equation.pin())
+            .collect()
     }
 
     /// For each edge, whether the pins leave it a single length and a single
@@ -303,7 +448,7 @@ impl Outline {
     pub fn constrained_edges(&self) -> Vec<bool> {
         let count = self.corners.len();
         let system = System::new(self);
-        if system.pins.is_empty() {
+        if system.equations.is_empty() {
             return vec![false; count];
         }
 
@@ -487,15 +632,7 @@ mod tests {
 
     #[test]
     fn opposite_walls_of_different_lengths_are_a_conflict() {
-        let mut conflicting = rectangle();
-        for (index, corner) in conflicting.corners.iter_mut().enumerate() {
-            corner.edge.orientation = Some(match index % 2 {
-                0 => Orientation::Horizontal,
-                _ => Orientation::Vertical,
-            });
-        }
-        conflicting.corners[0].edge.length = Some(4000.0);
-        conflicting.corners[2].edge.length = Some(3000.0);
+        let conflicting = opposite_walls_of_different_lengths();
 
         let mut solved = conflicting.clone();
         assert_eq!(solved.solve(None), Err(Conflict));
@@ -509,6 +646,107 @@ mod tests {
             corner.angle = Some(90.0);
         }
         assert_eq!(outline.solve(None), Err(Conflict));
+    }
+
+    fn opposite_walls_of_different_lengths() -> Outline {
+        let mut outline = rectangle();
+        for (index, corner) in outline.corners.iter_mut().enumerate() {
+            corner.edge.orientation = Some(match index % 2 {
+                0 => Orientation::Horizontal,
+                _ => Orientation::Vertical,
+            });
+        }
+        outline.corners[0].edge.length = Some(4000.0);
+        outline.corners[2].edge.length = Some(3000.0);
+        outline
+    }
+
+    /// Compare pins whatever their order.
+    fn assert_same_pins(mut actual: Vec<Pin>, expected: &[Pin]) {
+        let key = |pin: &Pin| format!("{pin:?}");
+        let mut expected = expected.to_vec();
+        actual.sort_by_key(key);
+        expected.sort_by_key(key);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn pins_that_hold_are_not_conflicting() {
+        assert_eq!(rectangle().conflicting_pins(), []);
+        assert_eq!(FloorPlan::dummy().outline.conflicting_pins(), []);
+    }
+
+    #[test]
+    fn every_pin_of_a_conflict_is_conflicting() {
+        // Without either length, the others hold as a rectangle. Without an
+        // orientation, they hold as a trapezoid, or with the long wall
+        // slanting between the sides. But the short wall cannot slant to
+        // reach both sides: its orientation is no part of the conflict.
+        assert_same_pins(
+            opposite_walls_of_different_lengths().conflicting_pins(),
+            &[
+                Pin::Length(0),
+                Pin::Orientation(0),
+                Pin::Orientation(1),
+                Pin::Length(2),
+                Pin::Orientation(3),
+            ],
+        );
+    }
+
+    #[test]
+    fn an_edge_far_from_its_pinned_orientation_turns() {
+        let mut outline = rectangle();
+        outline.corners[1].edge.orientation = Some(Orientation::Horizontal);
+        assert_eq!(outline.solve(None), Ok(()));
+        assert_pins_hold(&outline);
+        // It does not flatten, though turning it that far stretches it.
+        assert!(outline.edge_length(1) >= 3000.0);
+    }
+
+    #[test]
+    fn a_conflict_needing_two_removals_is_found() {
+        // No two of these angles can hold together.
+        let mut outline = outline(&[(0.0, 0.0), (1000.0, 0.0), (0.0, 1000.0)]);
+        for corner in &mut outline.corners {
+            corner.angle = Some(90.0);
+        }
+        assert_same_pins(
+            outline.conflicting_pins(),
+            &[Pin::Angle(0), Pin::Angle(1), Pin::Angle(2)],
+        );
+    }
+
+    #[test]
+    fn several_conflicts_are_all_found() {
+        // Twice two edges pinned to the same orientation, around a corner
+        // pinned to a right angle: neither conflict goes away with a pin of
+        // the other removed.
+        let mut outline = FloorPlan::dummy().outline;
+        for corner in &mut outline.corners {
+            *corner = Corner::at(corner.position.x, corner.position.y);
+        }
+        outline.corners[0].edge.orientation = Some(Orientation::Horizontal);
+        outline.corners[1].edge.orientation = Some(Orientation::Horizontal);
+        outline.corners[1].angle = Some(90.0);
+        outline.corners[3].edge.orientation = Some(Orientation::Vertical);
+        outline.corners[4].edge.orientation = Some(Orientation::Vertical);
+        outline.corners[4].angle = Some(90.0);
+        // And a pin out of both.
+        outline.corners[2].edge.length = Some(1500.0);
+
+        assert_eq!(outline.clone().solve(None), Err(Conflict));
+        assert_same_pins(
+            outline.conflicting_pins(),
+            &[
+                Pin::Orientation(0),
+                Pin::Orientation(1),
+                Pin::Angle(1),
+                Pin::Orientation(3),
+                Pin::Orientation(4),
+                Pin::Angle(4),
+            ],
+        );
     }
 
     #[test]
