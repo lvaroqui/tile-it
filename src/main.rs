@@ -11,7 +11,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Tile It",
         options,
-        Box::new(|_cc| Ok(Box::new(App::default()))),
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
 }
 
@@ -24,7 +24,22 @@ struct App {
     status: String,
 }
 
+/// Key of the path of the last project in the eframe storage.
+const LAST_PROJECT_KEY: &str = "last_project";
+
 impl App {
+    /// Start on the project that was open when the app was last closed, if any.
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut app = Self::default();
+        let last_project = (cc.storage)
+            .and_then(|storage| eframe::get_value::<Option<PathBuf>>(storage, LAST_PROJECT_KEY))
+            .flatten();
+        if let Some(path) = last_project {
+            app.load_from(path);
+        }
+        app
+    }
+
     fn file_dialog() -> rfd::FileDialog {
         rfd::FileDialog::new().add_filter("Floor plan", &["json"])
     }
@@ -36,9 +51,12 @@ impl App {
     }
 
     fn open(&mut self) {
-        let Some(path) = Self::file_dialog().pick_file() else {
-            return;
-        };
+        if let Some(path) = Self::file_dialog().pick_file() {
+            self.load_from(path);
+        }
+    }
+
+    fn load_from(&mut self, path: PathBuf) {
         match FloorPlan::load(&path) {
             Ok(plan) => {
                 self.plan = plan;
@@ -144,5 +162,9 @@ impl eframe::App for App {
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui));
         egui::CentralPanel::default().show(ui, |ui| self.canvas(ui));
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, LAST_PROJECT_KEY, &self.path);
     }
 }
