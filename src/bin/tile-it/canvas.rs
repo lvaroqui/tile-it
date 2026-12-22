@@ -44,7 +44,15 @@ const ANGLE_LABEL_DISTANCE: f32 = 26.0;
 /// bold face.
 const BOLD_OFFSET: f32 = 0.6;
 
+/// Distance from what a pin editor pins down to the top of the editor.
+const EDITOR_OFFSET: f32 = 14.0;
+const EDITOR_WIDTH: f32 = 64.0;
+
 const EDGE_WIDTH: f32 = 2.0;
+/// How much wider an edge is under the pointer.
+const HOVERED_EDGE_GROWTH: f32 = 2.0;
+/// How much bigger the text or the icon of a label is under the pointer.
+const HOVERED_LABEL_GROWTH: f32 = 2.0;
 /// Width of an edge whose length and direction are both set by the pins.
 const CONSTRAINED_EDGE_WIDTH: f32 = 4.0;
 
@@ -58,12 +66,81 @@ pub struct Canvas {
     /// Corner just inserted, following the pointer until the button that
     /// inserted it is released.
     inserted_corner: Option<usize>,
-    /// Corner moved by the pointer on this frame, which the solver moves the
+    /// Corners moved by the pointer on this frame, which the solver moves the
     /// other corners around.
-    held_corner: Option<usize>,
+    held_corners: Vec<usize>,
+    /// The edge being dragged.
+    dragged_edge: Option<EdgeDrag>,
     /// The pins in conflict, kept from a frame to the next as long as the
     /// pins do not change: they take long to find.
     conflict: Option<Conflict>,
+    /// Where the labels of the edges were drawn on the last frame: they take
+    /// the pointer for their edge.
+    edge_labels: Vec<egui::Rect>,
+    /// Where the pinned angles were drawn on the last frame, by corner.
+    angle_labels: Vec<(usize, egui::Rect)>,
+    /// What the context menu of the canvas was opened on.
+    menu: Option<Hit>,
+    /// The pinned length or angle being typed.
+    editor: Option<Editor>,
+}
+
+/// An edge following the pointer across its direction.
+struct EdgeDrag {
+    edge: usize,
+    /// Where on the floor the pointer took the edge.
+    grabbed: Point,
+    /// Where the ends of the edge were then.
+    ends: [Point; 2],
+    /// The direction the edge moves in, of length one.
+    normal: (f64, f64),
+}
+
+/// What is under the pointer, corners aside.
+#[derive(Clone, Copy, PartialEq)]
+enum Hit {
+    Edge(usize),
+    /// The pinned angle of a corner.
+    Angle(usize),
+}
+
+/// The field a pinned length or angle is typed in.
+struct Editor {
+    /// The pin edited, a length or an angle.
+    pin: Pin,
+    text: String,
+    /// Whether it is yet to be shown, and to take the keyboard.
+    opening: bool,
+}
+
+impl Editor {
+    /// The value typed, if it is one the pin can take.
+    fn value(&self) -> Option<f64> {
+        let value: f64 = self.text.trim().replace(',', ".").parse().ok()?;
+        let valid = match self.pin {
+            Pin::Angle(_) => value > 0.0 && value < 360.0,
+            _ => value > 0.0 && value.is_finite(),
+        };
+        valid.then_some(value)
+    }
+
+    /// Pin the value typed, if any.
+    fn commit(&self, outline: &mut Outline) {
+        if let (Some(value), Some(pinned)) = (self.value(), pinned_value(outline, self.pin)) {
+            *pinned = Some(value);
+        }
+    }
+}
+
+/// The value of a pinned length or angle.
+fn pinned_value(outline: &mut Outline, pin: Pin) -> Option<&mut Option<f64>> {
+    match pin {
+        Pin::Length(index) => {
+            (outline.corners.get_mut(index)).map(|corner| &mut corner.edge.length)
+        }
+        Pin::Angle(index) => (outline.corners.get_mut(index)).map(|corner| &mut corner.angle),
+        Pin::Orientation(_) => None,
+    }
 }
 
 /// The pins of an outline in conflict.
@@ -194,9 +271,32 @@ impl Canvas {
     pub fn ui(&mut self, ui: &mut egui::Ui, outline: &mut Outline) {
         let (canvas, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        let clicked_on = (response.interact_pointer_pos())
+            .and_then(|pointer| self.hit(outline, canvas, pointer));
         // A double click with shift is two corners inserted in a row.
         if response.double_clicked() && !ui.input(|input| input.modifiers.shift) {
-            self.zoom_to_fit();
+            match clicked_on {
+                Some(Hit::Edge(index)) => self.edit(outline, Pin::Length(index)),
+                Some(Hit::Angle(index)) => self.edit(outline, Pin::Angle(index)),
+                None => self.zoom_to_fit(),
+            }
+        }
+        if response.secondary_clicked() {
+            self.menu = clicked_on;
+        }
+        if let Some(hit) = self.menu {
+            let mut edited = None;
+            response.context_menu(|ui| edited = menu(ui, outline, hit));
+            if let Some(pin) = edited {
+                self.edit(outline, pin);
+            }
+        }
+        // Nothing shows as hovered while panning or inserting a corner.
+        let hovered = (response.hover_pos())
+            .filter(|_| !response.dragged() && !ui.input(|input| input.modifiers.shift))
+            .and_then(|pointer| self.hit(outline, canvas, pointer));
+        if hovered.is_some() {
+            ui.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         // The view is not fitted again while the outline is edited: it would
         // move under the pointer.
@@ -206,12 +306,21 @@ impl Canvas {
             self.view = View::fit(outline, canvas.size());
             self.fit = Fit::Fitted(canvas.size());
         }
-        self.held_corner = None;
+        self.held_corners.clear();
         let insertion_preview = self.insert_corners(ui, &response, outline, canvas);
         // The drag that follows an insertion moves the new corner.
         if self.inserted_corner.is_none() {
+            self.drag_edges(ui, &response, outline, canvas);
+        }
+        // An edge under the pointer takes the drag from the background.
+        if self.inserted_corner.is_none() && self.dragged_edge.is_none() {
             self.pan_and_zoom(ui, &response, canvas);
         }
+        // The edge dragged shows as the hovered one does.
+        let hovered = match &self.dragged_edge {
+            Some(drag) => Some(Hit::Edge(drag.edge)),
+            None => hovered,
+        };
         let view = self.view;
 
         // The corners are added after the canvas, so they take the pointer
@@ -221,7 +330,7 @@ impl Canvas {
             .or(self.inserted_corner);
 
         // On a conflict the outline is left as edited, pins not holding.
-        if outline.solve(self.held_corner).is_ok() {
+        if outline.solve(&self.held_corners).is_ok() {
             self.conflict = None;
         } else if (self.conflict.as_ref())
             .is_none_or(|conflict| conflict.pins != Conflict::pins_of(outline))
@@ -257,6 +366,10 @@ impl Canvas {
                 Some(true) => CONSTRAINED_EDGE_WIDTH,
                 _ => EDGE_WIDTH,
             };
+            let width = match hovered == Some(Hit::Edge(index)) {
+                true => width + HOVERED_EDGE_GROWTH,
+                false => width,
+            };
             let color = match conflict {
                 Some(conflict) if conflict.has_edge(index) => CONFLICT,
                 _ => OUTLINE,
@@ -268,6 +381,7 @@ impl Canvas {
             Some(conflict) if conflict.has(pin) => CONFLICT,
             _ => PIN,
         };
+        let mut edge_labels = Vec::new();
         for (index, (&start, &end)) in edges().enumerate() {
             let edge = &outline.corners[index].edge;
             let length = match edge.length {
@@ -277,14 +391,19 @@ impl Canvas {
             let orientation = (edge.orientation)
                 .map(|orientation| (orientation, pin_color(Pin::Orientation(index))));
             let middle = start + (end - start) / 2.0;
-            edge_label(&painter, middle, orientation, length);
+            let hovered = hovered == Some(Hit::Edge(index));
+            edge_labels.push(label(&painter, middle, orientation, length, hovered));
         }
+        self.edge_labels = edge_labels;
+        self.angle_labels.clear();
         let inward = inward_directions(&on_screen);
         for (index, corner) in outline.corners.iter().enumerate() {
             if let Some(angle) = corner.angle {
                 let center = on_screen[index] + inward[index] * ANGLE_LABEL_DISTANCE;
                 let angle = Text::bold(degrees(angle), pin_color(Pin::Angle(index)));
-                edge_label(&painter, center, None, angle);
+                let hovered = hovered == Some(Hit::Angle(index));
+                let drawn = label(&painter, center, None, angle, hovered);
+                self.angle_labels.push((index, drawn));
             }
         }
 
@@ -301,6 +420,122 @@ impl Canvas {
             painter.circle_filled(preview, CORNER_RADIUS + 2.0, BACKGROUND);
             painter.circle_stroke(preview, CORNER_RADIUS + 2.0, (2.0, HIGHLIGHT));
         }
+        self.show_editor(ui, outline, &on_screen);
+    }
+
+    /// What is at `pointer`, on screen.
+    fn hit(&self, outline: &Outline, canvas: egui::Rect, pointer: egui::Pos2) -> Option<Hit> {
+        let on_angle = (self.angle_labels.iter())
+            .find(|(_, rect)| rect.contains(pointer))
+            .map(|&(corner, _)| Hit::Angle(corner));
+        if on_angle.is_some() {
+            return on_angle;
+        }
+        (self.edge_labels.iter())
+            .position(|label| label.contains(pointer))
+            .or_else(|| closest_edge(outline, self.view, canvas, pointer).map(|(edge, _)| edge))
+            .map(Hit::Edge)
+    }
+
+    /// Open the editor on a pinned length or angle, starting from its value or
+    /// from the current one when it is not pinned.
+    fn edit(&mut self, outline: &mut Outline, pin: Pin) {
+        // The value being typed elsewhere is kept.
+        if let Some(editor) = self.editor.take() {
+            editor.commit(outline);
+        }
+        let current = match pin {
+            Pin::Length(index) => outline.edge_length(index),
+            Pin::Angle(index) => outline.corner_angle(index),
+            Pin::Orientation(_) => return,
+        };
+        let Some(pinned) = pinned_value(outline, pin) else {
+            return;
+        };
+        self.editor = Some(Editor {
+            pin,
+            text: rounded(pinned.unwrap_or(current)),
+            opening: true,
+        });
+    }
+
+    /// Show the editor under what it pins: a field for the value, pinned with
+    /// enter or by clicking away, and a button to remove the pin.
+    fn show_editor(&mut self, ui: &egui::Ui, outline: &mut Outline, on_screen: &[egui::Pos2]) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        let at = |index: usize| on_screen.get(index % on_screen.len().max(1)).copied();
+        let (anchor, unit) = match editor.pin {
+            Pin::Length(index) => (
+                at(index)
+                    .zip(at(index + 1))
+                    .map(|(start, end)| start + (end - start) / 2.0),
+                "mm",
+            ),
+            Pin::Angle(index) => (at(index), "°"),
+            Pin::Orientation(_) => (None, ""),
+        };
+        let is_pinned = pinned_value(outline, editor.pin).is_some_and(|pinned| pinned.is_some());
+        let Some(anchor) = anchor else {
+            self.editor = None;
+            return;
+        };
+
+        let mut entered = false;
+        let mut erased = false;
+        let area = egui::Area::new(ui.scope_id().with("pin editor"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::CENTER_TOP)
+            .fixed_pos(anchor + egui::vec2(0.0, EDITOR_OFFSET))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let text_color = match editor.value() {
+                            Some(_) => None,
+                            None => Some(CONFLICT),
+                        };
+                        let field = egui::TextEdit::singleline(&mut editor.text)
+                            .desired_width(EDITOR_WIDTH)
+                            .text_color_opt(text_color)
+                            .show(ui);
+                        if editor.opening {
+                            field.response.request_focus();
+                            let mut state = field.state;
+                            let all = egui::text::CCursorRange::select_all_str(&editor.text);
+                            state.cursor.set_char_range(Some(all));
+                            state.store(ui.ctx(), field.response.id);
+                        }
+                        entered = field.response.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        ui.label(unit);
+                        erased = ui
+                            .add_enabled(is_pinned, egui::Button::new("Erase"))
+                            .on_hover_text("Remove the pin")
+                            .clicked();
+                    });
+                });
+            });
+
+        let escaped = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        // The click that opened the editor is elsewhere too.
+        let clicked_away = !editor.opening && area.response.clicked_elsewhere();
+        editor.opening = false;
+        if erased {
+            if let Some(pinned) = pinned_value(outline, editor.pin) {
+                *pinned = None;
+            }
+        } else if entered && editor.value().is_none() {
+            // A value that cannot be pinned is left to be fixed.
+            return;
+        } else if entered || clicked_away {
+            editor.commit(outline);
+        } else if !escaped {
+            return;
+        }
+        self.editor = None;
+        // The pins changed after the outline was solved and drawn.
+        ui.ctx().request_repaint();
     }
 
     /// Insert a corner on the edge under the pointer when it is pressed with
@@ -329,7 +564,7 @@ impl Canvas {
                 Some(corner) if down => {
                     if let Some(pointer) = pointer {
                         corner.position = snapped(view, pointer + self.grab_offset, canvas);
-                        self.held_corner = Some(index);
+                        self.held_corners.push(index);
                     }
                     ui.set_cursor_icon(egui::CursorIcon::Grabbing);
                 }
@@ -347,11 +582,71 @@ impl Canvas {
         ui.set_cursor_icon(egui::CursorIcon::Crosshair);
         if pressed {
             let index = outline.insert_corner(edge, snapped(view, on_edge, canvas));
+            // The corners after the new one changed index.
+            self.editor = None;
             self.inserted_corner = Some(index);
             self.grab_offset = on_edge - pointer;
             return None;
         }
         Some(on_edge)
+    }
+
+    /// Move the edge dragged by the pointer across its direction, which
+    /// offsets a wall without turning it.
+    fn drag_edges(
+        &mut self,
+        ui: &egui::Ui,
+        canvas_response: &egui::Response,
+        outline: &mut Outline,
+        canvas: egui::Rect,
+    ) {
+        let view = self.view;
+        let count = outline.corners.len();
+        if canvas_response.drag_started_by(egui::PointerButton::Primary) {
+            // The drag starts some way from where the button was pressed.
+            let pressed_at = ui.input(|input| input.pointer.press_origin());
+            self.dragged_edge = pressed_at.and_then(|pressed_at| {
+                let Hit::Edge(edge) = self.hit(outline, canvas, pressed_at)? else {
+                    return None;
+                };
+                let ends = [edge, (edge + 1) % count].map(|index| outline.corners[index].position);
+                let along = (ends[1].x - ends[0].x, ends[1].y - ends[0].y);
+                let length = along.0.hypot(along.1);
+                // An edge without length has no direction to move across.
+                (length > 0.0).then(|| EdgeDrag {
+                    edge,
+                    grabbed: view.to_floor(pressed_at, canvas),
+                    ends,
+                    normal: (-along.1 / length, along.0 / length),
+                })
+            });
+        }
+        if !canvas_response.dragged_by(egui::PointerButton::Primary) {
+            self.dragged_edge = None;
+        }
+        let Some(drag) = &self.dragged_edge else {
+            return;
+        };
+        ui.set_cursor_icon(egui::CursorIcon::Grabbing);
+        let Some(pointer) = canvas_response.interact_pointer_pos() else {
+            return;
+        };
+        let pointer = view.to_floor(pointer, canvas);
+        let (normal_x, normal_y) = drag.normal;
+        // Snapped to the millimeter, as the corners are.
+        let offset = ((pointer.x - drag.grabbed.x) * normal_x
+            + (pointer.y - drag.grabbed.y) * normal_y)
+            .round();
+        for (end, start) in [drag.edge, (drag.edge + 1) % count]
+            .into_iter()
+            .zip(drag.ends)
+        {
+            if let Some(corner) = outline.corners.get_mut(end) {
+                corner.position =
+                    Point::new(start.x + offset * normal_x, start.y + offset * normal_y);
+                self.held_corners.push(end);
+            }
+        }
     }
 
     /// Pan by dragging the background, zoom around the pointer by scrolling or
@@ -400,6 +695,7 @@ impl Canvas {
     ) -> Option<usize> {
         let mut active_corner = None;
         let mut removed_corner = None;
+        let mut edited_corner = None;
         let can_remove = outline.can_remove_corner();
         for (index, corner) in outline.corners.iter_mut().enumerate() {
             let on_screen = view.to_screen(corner.position, canvas);
@@ -408,12 +704,19 @@ impl Canvas {
             let id = ui.scope_id().with(("corner", index));
             let response = ui.interact(grab_area, id, egui::Sense::click_and_drag());
             response.context_menu(|ui| {
+                if edit_button(ui, "Set angle…") {
+                    edited_corner = Some(index);
+                }
+                ui.separator();
                 let delete = ui.add_enabled(can_remove, egui::Button::new("Delete"));
                 if delete.clicked() {
                     removed_corner = Some(index);
                 }
             });
 
+            if response.double_clicked() {
+                edited_corner = Some(index);
+            }
             if response.drag_started()
                 && let Some(pointer) = response.interact_pointer_pos()
             {
@@ -423,7 +726,7 @@ impl Canvas {
                 && let Some(pointer) = response.interact_pointer_pos()
             {
                 corner.position = snapped(view, pointer + self.grab_offset, canvas);
-                self.held_corner = Some(index);
+                self.held_corners.push(index);
                 ui.set_cursor_icon(egui::CursorIcon::Grabbing);
                 active_corner = Some(index);
             } else if response.hovered() {
@@ -433,7 +736,11 @@ impl Canvas {
         }
         if let Some(index) = removed_corner {
             outline.remove_corner(index);
+            self.editor = None;
             return None;
+        }
+        if let Some(index) = edited_corner {
+            self.edit(outline, Pin::Angle(index));
         }
         active_corner
     }
@@ -578,16 +885,25 @@ impl Text {
 
 /// Draw a label centered on `center`, on an opaque background to stay readable
 /// over the outline: the icon of a pinned orientation, if any, then a text.
-fn edge_label(
+///
+/// Returns where it was drawn.
+fn label(
     painter: &egui::Painter,
     center: egui::Pos2,
     orientation: Option<(Orientation, egui::Color32)>,
     text: Text,
-) {
-    let font = egui::FontId::proportional(LABEL_FONT_SIZE);
+    hovered: bool,
+) -> egui::Rect {
+    // A label grows under the pointer, to show that it can be acted on.
+    let grown = |size: f32| match hovered {
+        true => size + HOVERED_LABEL_GROWTH,
+        false => size,
+    };
+    let font = egui::FontId::proportional(grown(LABEL_FONT_SIZE));
     let galley = painter.layout_no_wrap(text.text, font, text.color);
+    let icon_size = grown(ICON_SIZE);
     let (icon_width, icon_height) = match orientation {
-        Some(_) => (ICON_SIZE + ICON_GAP, ICON_SIZE),
+        Some(_) => (icon_size + ICON_GAP, icon_size),
         None => (0.0, 0.0),
     };
     let size = egui::vec2(
@@ -595,17 +911,21 @@ fn edge_label(
         galley.size().y.max(icon_height),
     );
     let rect = egui::Rect::from_center_size(center, size);
-    painter.rect_filled(rect.expand(3.0), 3.0, BACKGROUND);
+    let background = rect.expand(3.0);
+    painter.rect_filled(background, 3.0, BACKGROUND);
+    if hovered {
+        painter.rect_stroke(background, 3.0, (1.0, HIGHLIGHT), egui::StrokeKind::Outside);
+    }
 
     if let Some((orientation, color)) = orientation {
         let icon = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + ICON_SIZE / 2.0, center.y),
-            egui::Vec2::splat(ICON_SIZE),
+            egui::pos2(rect.left() + icon_size / 2.0, center.y),
+            egui::Vec2::splat(icon_size),
         );
         painter.rect_filled(icon, 3.0, ICON_BACKGROUND);
         let half = match orientation {
-            Orientation::Horizontal => egui::vec2(ICON_SIZE / 2.0 - 3.0, 0.0),
-            Orientation::Vertical => egui::vec2(0.0, ICON_SIZE / 2.0 - 3.0),
+            Orientation::Horizontal => egui::vec2(icon_size / 2.0 - 3.0, 0.0),
+            Orientation::Vertical => egui::vec2(0.0, icon_size / 2.0 - 3.0),
         };
         painter.line_segment([icon.center() - half, icon.center() + half], (2.0, color));
     }
@@ -616,4 +936,393 @@ fn edge_label(
         painter.galley(text_pos + offset, galley.clone(), text.color);
     }
     painter.galley(text_pos, galley, text.color);
+    background
+}
+
+/// A button of a context menu opening a pin editor, which tells that a double
+/// click does the same.
+fn edit_button(ui: &mut egui::Ui, name: &str) -> bool {
+    ui.add(egui::Button::new(name).shortcut_text("Double-click"))
+        .clicked()
+}
+
+/// The context menu of what was hit.
+///
+/// Returns the pin to open the editor on, if asked for.
+fn menu(ui: &mut egui::Ui, outline: &mut Outline, hit: Hit) -> Option<Pin> {
+    let (Hit::Edge(index) | Hit::Angle(index)) = hit;
+    let corner = outline.corners.get_mut(index)?;
+    match hit {
+        Hit::Edge(_) => {
+            if edit_button(ui, "Set length…") {
+                return Some(Pin::Length(index));
+            }
+            ui.separator();
+            let pinned = &mut corner.edge.orientation;
+            for (orientation, name) in [
+                (None, "No constraint"),
+                (Some(Orientation::Horizontal), "Horizontal"),
+                (Some(Orientation::Vertical), "Vertical"),
+            ] {
+                if ui.radio(*pinned == orientation, name).clicked() {
+                    *pinned = orientation;
+                }
+            }
+        }
+        Hit::Angle(_) => {
+            if edit_button(ui, "Set angle…") {
+                return Some(Pin::Angle(index));
+            }
+            ui.separator();
+            if ui.button("Delete").clicked() {
+                corner.angle = None;
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use tile_it::FloorPlan;
+
+    use super::*;
+
+    /// A canvas on the dummy floor plan, and where it is on screen.
+    struct State {
+        canvas: Canvas,
+        outline: Outline,
+        rect: egui::Rect,
+    }
+
+    type Tested = Harness<'static, State>;
+
+    fn canvas() -> Tested {
+        let state = State {
+            canvas: Canvas::default(),
+            outline: FloorPlan::dummy().outline,
+            rect: egui::Rect::NOTHING,
+        };
+        let mut tested = Harness::builder()
+            // The field of the editor has no name.
+            .with_accessibility_check(false)
+            // Short enough for two clicks in a row to make a double click.
+            .with_step_dt(1.0 / 60.0)
+            .with_size(egui::vec2(900.0, 700.0))
+            .build_ui_state(
+                |ui, state: &mut State| {
+                    state.rect = ui.available_rect_before_wrap();
+                    state.canvas.ui(ui, &mut state.outline);
+                },
+                state,
+            );
+        tested.run();
+        tested
+    }
+
+    fn click(tested: &mut Tested, pos: egui::Pos2, button: egui::PointerButton) {
+        tested.event(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            tested.event(egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            tested.step();
+        }
+    }
+
+    fn double_click(tested: &mut Tested, pos: egui::Pos2) {
+        // Long enough after an earlier click not to count with it.
+        tested.run_steps(40);
+        click(tested, pos, egui::PointerButton::Primary);
+        click(tested, pos, egui::PointerButton::Primary);
+        tested.run();
+    }
+
+    fn right_click(tested: &mut Tested, pos: egui::Pos2) {
+        click(tested, pos, egui::PointerButton::Secondary);
+        tested.run();
+    }
+
+    fn choose(tested: &mut Tested, entry: &str) {
+        tested.get_by_label_contains(entry).click();
+        tested.run();
+    }
+
+    fn type_text(tested: &mut Tested, text: &str) {
+        tested.event(egui::Event::Text(text.to_owned()));
+        tested.run();
+    }
+
+    fn press_key(tested: &mut Tested, key: egui::Key) {
+        tested.key_press(key);
+        tested.run();
+    }
+
+    fn corner(tested: &Tested, index: usize) -> egui::Pos2 {
+        let state = tested.state();
+        (state.canvas.view).to_screen(state.outline.corners[index].position, state.rect)
+    }
+
+    /// A point of an edge away from its label.
+    fn on_edge(tested: &Tested, index: usize) -> egui::Pos2 {
+        let corners = tested.state().outline.corners.len();
+        let (start, end) = (corner(tested, index), corner(tested, (index + 1) % corners));
+        start + (end - start) * 0.2
+    }
+
+    fn edge_label(tested: &Tested, index: usize) -> egui::Pos2 {
+        tested.state().canvas.edge_labels[index].center()
+    }
+
+    fn angle_label(tested: &Tested, corner: usize) -> egui::Pos2 {
+        let labels = &tested.state().canvas.angle_labels;
+        let (_, rect) = (labels.iter().find(|(index, _)| *index == corner))
+            .expect("the corner has a pinned angle");
+        rect.center()
+    }
+
+    fn empty_space(tested: &Tested) -> egui::Pos2 {
+        tested.state().rect.center()
+    }
+
+    /// The pin being edited and the text of its field.
+    fn editor(tested: &Tested) -> Option<(Pin, &str)> {
+        let editor = tested.state().canvas.editor.as_ref()?;
+        Some((editor.pin, editor.text.as_str()))
+    }
+
+    fn outline(tested: &Tested) -> &Outline {
+        &tested.state().outline
+    }
+
+    #[test]
+    fn double_clicking_an_edge_edits_its_length() {
+        let mut tested = canvas();
+        let at = on_edge(&tested, 4);
+        double_click(&mut tested, at);
+        assert_eq!(editor(&tested), Some((Pin::Length(4), "2500")));
+    }
+
+    #[test]
+    fn a_typed_length_is_pinned_with_enter() {
+        let mut tested = canvas();
+        let at = edge_label(&tested, 2);
+        double_click(&mut tested, at);
+        assert_eq!(editor(&tested), Some((Pin::Length(2), "1500")));
+
+        // The value shown is selected, so typing replaces it.
+        type_text(&mut tested, "1800");
+        press_key(&mut tested, egui::Key::Enter);
+        assert_eq!(editor(&tested), None);
+        assert_eq!(outline(&tested).corners[2].edge.length, Some(1800.0));
+        assert!((outline(&tested).edge_length(2) - 1800.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_typed_length_is_pinned_by_clicking_away() {
+        let mut tested = canvas();
+        let at = edge_label(&tested, 2);
+        double_click(&mut tested, at);
+        type_text(&mut tested, "1700");
+        let away = empty_space(&tested);
+        click(&mut tested, away, egui::PointerButton::Primary);
+        tested.run();
+        assert_eq!(editor(&tested), None);
+        assert_eq!(outline(&tested).corners[2].edge.length, Some(1700.0));
+    }
+
+    #[test]
+    fn escape_leaves_the_pin_as_it_was() {
+        let mut tested = canvas();
+        let at = edge_label(&tested, 2);
+        double_click(&mut tested, at);
+        type_text(&mut tested, "1800");
+        press_key(&mut tested, egui::Key::Escape);
+        assert_eq!(editor(&tested), None);
+        assert_eq!(outline(&tested).corners[2].edge.length, None);
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_pinned_keeps_the_editor_open() {
+        let mut tested = canvas();
+        let at = edge_label(&tested, 2);
+        double_click(&mut tested, at);
+        type_text(&mut tested, "abc");
+        press_key(&mut tested, egui::Key::Enter);
+        assert_eq!(editor(&tested), Some((Pin::Length(2), "abc")));
+        assert_eq!(outline(&tested).corners[2].edge.length, None);
+    }
+
+    #[test]
+    fn the_erase_button_removes_a_pinned_length() {
+        let mut tested = canvas();
+        let at = edge_label(&tested, 0);
+        double_click(&mut tested, at);
+        assert_eq!(editor(&tested), Some((Pin::Length(0), "4000")));
+        choose(&mut tested, "Erase");
+        assert_eq!(editor(&tested), None);
+        assert_eq!(outline(&tested).corners[0].edge.length, None);
+    }
+
+    #[test]
+    fn double_clicking_a_corner_edits_its_angle() {
+        let mut tested = canvas();
+        let at = corner(&tested, 4);
+        double_click(&mut tested, at);
+        assert_eq!(editor(&tested), Some((Pin::Angle(4), "90")));
+        type_text(&mut tested, "80");
+        press_key(&mut tested, egui::Key::Enter);
+        assert_eq!(outline(&tested).corners[4].angle, Some(80.0));
+        assert!((outline(&tested).corner_angle(4) - 80.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn double_clicking_a_pinned_angle_edits_it() {
+        let mut tested = canvas();
+        let at = angle_label(&tested, 3);
+        double_click(&mut tested, at);
+        assert_eq!(editor(&tested), Some((Pin::Angle(3), "270")));
+    }
+
+    #[test]
+    fn double_clicking_empty_space_edits_nothing() {
+        let mut tested = canvas();
+        let at = empty_space(&tested);
+        double_click(&mut tested, at);
+        assert_eq!(editor(&tested), None);
+    }
+
+    #[test]
+    fn the_menu_of_an_edge_pins_its_orientation() {
+        let mut tested = canvas();
+        let at = on_edge(&tested, 3);
+        right_click(&mut tested, at);
+        choose(&mut tested, "Vertical");
+        let pinned = outline(&tested).corners[3].edge.orientation;
+        assert_eq!(pinned, Some(Orientation::Vertical));
+        assert!(
+            tested.query_by_label("Vertical").is_none(),
+            "the menu closed"
+        );
+    }
+
+    #[test]
+    fn the_menu_of_an_edge_edits_its_length() {
+        let mut tested = canvas();
+        let at = on_edge(&tested, 4);
+        right_click(&mut tested, at);
+        choose(&mut tested, "Set length");
+        assert_eq!(editor(&tested), Some((Pin::Length(4), "2500")));
+    }
+
+    #[test]
+    fn the_menu_of_an_edge_removes_its_orientation() {
+        let mut tested = canvas();
+        let at = edge_label(&tested, 0);
+        right_click(&mut tested, at);
+        choose(&mut tested, "No constraint");
+        assert_eq!(outline(&tested).corners[0].edge.orientation, None);
+    }
+
+    #[test]
+    fn the_menu_of_a_corner_edits_its_angle() {
+        let mut tested = canvas();
+        let at = corner(&tested, 2);
+        right_click(&mut tested, at);
+        choose(&mut tested, "Set angle");
+        assert_eq!(editor(&tested), Some((Pin::Angle(2), "90")));
+    }
+
+    #[test]
+    fn the_menu_of_a_pinned_angle_edits_or_removes_it() {
+        let mut tested = canvas();
+        let at = angle_label(&tested, 3);
+        right_click(&mut tested, at);
+        choose(&mut tested, "Set angle");
+        assert_eq!(editor(&tested), Some((Pin::Angle(3), "270")));
+        press_key(&mut tested, egui::Key::Escape);
+
+        right_click(&mut tested, at);
+        choose(&mut tested, "Delete");
+        assert_eq!(outline(&tested).corners[3].angle, None);
+    }
+
+    #[test]
+    fn empty_space_has_no_menu() {
+        let mut tested = canvas();
+        let at = empty_space(&tested);
+        right_click(&mut tested, at);
+        assert!(tested.query_by_label("Delete").is_none());
+        assert!(tested.query_by_label_contains("Set length").is_none());
+    }
+
+    /// Press the primary button at `from`, move to `to` and release it.
+    fn drag(tested: &mut Tested, from: egui::Pos2, to: egui::Pos2) {
+        let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        tested.event(egui::Event::PointerMoved(from));
+        tested.event(button(from, true));
+        tested.step();
+        for step in 1..=4 {
+            let pos = from + (to - from) * (step as f32 / 4.0);
+            tested.event(egui::Event::PointerMoved(pos));
+            tested.step();
+        }
+        tested.event(button(to, false));
+        tested.run();
+    }
+
+    #[test]
+    fn dragging_an_edge_moves_it_across_its_direction() {
+        let mut tested = canvas();
+        let view_center = tested.state().canvas.view.center;
+        let scale = tested.state().canvas.view.scale;
+        let before = [2, 3].map(|index| outline(&tested).corners[index].position);
+
+        // The edge is horizontal: only the vertical part of the drag counts.
+        let from = on_edge(&tested, 2);
+        drag(&mut tested, from, from + egui::vec2(30.0, 40.0));
+        let moved = (40.0 / scale).round();
+        for (index, before) in [2, 3].into_iter().zip(before) {
+            let after = outline(&tested).corners[index].position;
+            assert!((after.x - before.x).abs() < 1e-3, "{after:?}");
+            assert!((after.y - before.y - moved).abs() < 1e-3, "{after:?}");
+        }
+        assert_eq!(tested.state().canvas.view.center, view_center, "no panning");
+        assert!(tested.state().canvas.conflict.is_none());
+    }
+
+    #[test]
+    fn dragging_empty_space_pans() {
+        let mut tested = canvas();
+        let view_center = tested.state().canvas.view.center;
+        let before = outline(&tested).clone();
+        let from = empty_space(&tested);
+        drag(&mut tested, from, from + egui::vec2(30.0, 40.0));
+        assert_ne!(tested.state().canvas.view.center, view_center);
+        assert_eq!(outline(&tested), &before);
+    }
+
+    #[test]
+    fn a_label_grows_under_the_pointer() {
+        let mut tested = canvas();
+        let (hovered, other) = (2, 3);
+        let width =
+            |tested: &Tested, index: usize| tested.state().canvas.edge_labels[index].width();
+        let before = (width(&tested, hovered), width(&tested, other));
+        let at = edge_label(&tested, hovered);
+        tested.event(egui::Event::PointerMoved(at));
+        tested.run();
+        assert!(width(&tested, hovered) > before.0);
+        assert_eq!(width(&tested, other), before.1);
+    }
 }

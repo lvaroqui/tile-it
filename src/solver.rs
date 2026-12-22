@@ -364,11 +364,11 @@ impl System {
 impl Outline {
     /// Move the corners so that every pin holds, as little as possible.
     ///
-    /// The corner at `held`, typically the one being dragged, stays in place
-    /// as much as the pins allow, the others moving in its stead.
+    /// The corners at `held`, typically the ones being dragged, stay in place
+    /// as much as the pins allow, the others moving in their stead.
     ///
     /// On a [`Conflict`], the outline is left as it is.
-    pub fn solve(&mut self, held: Option<usize>) -> Result<(), Conflict> {
+    pub fn solve(&mut self, held: &[usize]) -> Result<(), Conflict> {
         let system = System::new(self);
         if system.equations.is_empty() {
             return Ok(());
@@ -376,7 +376,7 @@ impl Outline {
 
         let coordinates = coordinates(self);
         let mut weights = DVector::from_element(coordinates.len(), 1.0);
-        if let Some(held) = held.filter(|&held| held < self.corners.len()) {
+        for &held in held.iter().filter(|&&held| held < self.corners.len()) {
             weights[2 * held] = HELD_WEIGHT;
             weights[2 * held + 1] = HELD_WEIGHT;
         }
@@ -549,14 +549,14 @@ mod tests {
     #[test]
     fn an_outline_without_pins_is_left_alone() {
         let mut solved = rectangle();
-        assert_eq!(solved.solve(Some(1)), Ok(()));
+        assert_eq!(solved.solve(&[1]), Ok(()));
         assert_eq!(solved, rectangle());
     }
 
     #[test]
     fn pins_that_hold_leave_the_outline_alone() {
         let mut solved = FloorPlan::dummy().outline;
-        assert_eq!(solved.solve(None), Ok(()));
+        assert_eq!(solved.solve(&[]), Ok(()));
         assert_eq!(solved, FloorPlan::dummy().outline);
     }
 
@@ -564,7 +564,7 @@ mod tests {
     fn a_pinned_length_is_reached() {
         let mut outline = rectangle();
         outline.corners[0].edge.length = Some(3500.0);
-        assert_eq!(outline.solve(None), Ok(()));
+        assert_eq!(outline.solve(&[]), Ok(()));
         assert_pins_hold(&outline);
         // Both ends share the move, and the other corners do not move.
         assert_close(outline.corners[0].position.x, 250.0);
@@ -578,7 +578,7 @@ mod tests {
         outline.corners[0].edge.orientation = Some(Orientation::Horizontal);
         outline.corners[1].edge.orientation = Some(Orientation::Vertical);
         outline.corners[1].position.x = 4100.0;
-        assert_eq!(outline.solve(None), Ok(()));
+        assert_eq!(outline.solve(&[]), Ok(()));
         assert_pins_hold(&outline);
     }
 
@@ -586,7 +586,7 @@ mod tests {
     fn a_pinned_angle_is_reached() {
         let mut outline = outline(&[(0.0, 0.0), (1000.0, 0.0), (0.0, 1000.0)]);
         outline.corners[1].angle = Some(60.0);
-        assert_eq!(outline.solve(None), Ok(()));
+        assert_eq!(outline.solve(&[]), Ok(()));
         assert_pins_hold(&outline);
     }
 
@@ -594,7 +594,7 @@ mod tests {
     fn a_pinned_angle_is_reached_whatever_the_winding() {
         let mut outline = outline(&[(0.0, 1000.0), (1000.0, 0.0), (0.0, 0.0)]);
         outline.corners[1].angle = Some(60.0);
-        assert_eq!(outline.solve(None), Ok(()));
+        assert_eq!(outline.solve(&[]), Ok(()));
         assert_pins_hold(&outline);
     }
 
@@ -602,7 +602,7 @@ mod tests {
     fn a_reflex_angle_stays_reflex() {
         let mut outline = FloorPlan::dummy().outline;
         outline.corners[3].angle = Some(250.0);
-        assert_eq!(outline.solve(None), Ok(()));
+        assert_eq!(outline.solve(&[]), Ok(()));
         assert_pins_hold(&outline);
     }
 
@@ -610,7 +610,7 @@ mod tests {
     fn the_other_corners_follow_a_held_one() {
         let mut outline = FloorPlan::dummy().outline;
         outline.corners[1].position = Point::new(4300.0, 400.0);
-        assert_eq!(outline.solve(Some(1)), Ok(()));
+        assert_eq!(outline.solve(&[1]), Ok(()));
         assert_pins_hold(&outline);
         // The held corner is where it was put, give or take what it shares of
         // the move with the corners that follow it.
@@ -626,7 +626,7 @@ mod tests {
             corner.angle = Some(90.0);
         }
         outline.corners[2].position = Point::new(4200.0, 3100.0);
-        assert_eq!(outline.solve(None), Ok(()));
+        assert_eq!(outline.solve(&[]), Ok(()));
         assert_pins_hold(&outline);
     }
 
@@ -635,7 +635,7 @@ mod tests {
         let conflicting = opposite_walls_of_different_lengths();
 
         let mut solved = conflicting.clone();
-        assert_eq!(solved.solve(None), Err(Conflict));
+        assert_eq!(solved.solve(&[]), Err(Conflict));
         assert_eq!(solved, conflicting);
     }
 
@@ -645,7 +645,7 @@ mod tests {
         for corner in &mut outline.corners {
             corner.angle = Some(90.0);
         }
-        assert_eq!(outline.solve(None), Err(Conflict));
+        assert_eq!(outline.solve(&[]), Err(Conflict));
     }
 
     fn opposite_walls_of_different_lengths() -> Outline {
@@ -698,7 +698,7 @@ mod tests {
     fn an_edge_far_from_its_pinned_orientation_turns() {
         let mut outline = rectangle();
         outline.corners[1].edge.orientation = Some(Orientation::Horizontal);
-        assert_eq!(outline.solve(None), Ok(()));
+        assert_eq!(outline.solve(&[]), Ok(()));
         assert_pins_hold(&outline);
         // It does not flatten, though turning it that far stretches it.
         assert!(outline.edge_length(1) >= 3000.0);
@@ -735,7 +735,7 @@ mod tests {
         // And a pin out of both.
         outline.corners[2].edge.length = Some(1500.0);
 
-        assert_eq!(outline.clone().solve(None), Err(Conflict));
+        assert_eq!(outline.clone().solve(&[]), Err(Conflict));
         assert_same_pins(
             outline.conflicting_pins(),
             &[

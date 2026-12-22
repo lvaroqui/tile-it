@@ -137,7 +137,10 @@ impl App {
                 ui.label(&self.status);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.weak("Shift+click an edge to add a corner · Right-click a corner to delete it");
+                ui.weak(
+                    "Drag a corner or an edge to move it · Shift+click an edge to add a corner · \
+                     Double-click to pin · Right-click for more",
+                );
             });
         });
     }
