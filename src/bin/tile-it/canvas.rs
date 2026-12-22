@@ -17,7 +17,7 @@ const SCALE_RANGE: (f64, f64) = (0.002, 20.0);
 const SCROLL_ZOOM_SPEED: f32 = 0.005;
 
 /// The grid lines are never closer than this on screen.
-const GRID_MIN_SPACING: f64 = 12.0;
+const GRID_MIN_SPACING: f64 = 8.0;
 /// One grid line out of this many is a major one.
 const GRID_MAJOR_EVERY: i64 = 10;
 
@@ -48,6 +48,13 @@ const BOLD_OFFSET: f32 = 0.6;
 const EDITOR_OFFSET: f32 = 14.0;
 const EDITOR_WIDTH: f32 = 64.0;
 
+/// Padding of the background of a label around its content.
+const LABEL_PADDING: f32 = 3.0;
+/// Length of an edge that has to stay visible on each side of its label, on
+/// screen: a shorter edge gets no label, until it is hovered.
+const LABEL_END_GAP: f32 = 4.0;
+/// Gap between an edge and its label when it is shown beside it.
+const LABEL_ASIDE_GAP: f32 = 10.0;
 const EDGE_WIDTH: f32 = 2.0;
 /// How much wider an edge is under the pointer.
 const HOVERED_EDGE_GROWTH: f32 = 2.0;
@@ -76,7 +83,7 @@ pub struct Canvas {
     conflict: Option<Conflict>,
     /// Where the labels of the edges were drawn on the last frame: they take
     /// the pointer for their edge.
-    edge_labels: Vec<egui::Rect>,
+    edge_labels: Vec<Option<egui::Rect>>,
     /// Where the pinned angles were drawn on the last frame, by corner.
     angle_labels: Vec<(usize, egui::Rect)>,
     /// What the context menu of the canvas was opened on.
@@ -401,6 +408,10 @@ impl Canvas {
             _ => PIN,
         };
         let mut edge_labels = Vec::new();
+        // The label of a hovered edge too short to hold one, drawn last to be
+        // over the others.
+        let mut aside = None;
+        let center = egui::Rect::from_points(&on_screen).center();
         for (index, (&start, &end)) in edges().enumerate() {
             let edge = &outline.corners[index].edge;
             let length = match edge.length {
@@ -413,7 +424,28 @@ impl Canvas {
             let icons: Vec<_> = orientation.into_iter().chain(lock).collect();
             let middle = start + (end - start) / 2.0;
             let hovered = hovered == Some(Hit::Edge(index));
-            edge_labels.push(label(&painter, middle, &icons, length, hovered));
+            let size = label_size(&painter, &icons, &length, hovered);
+            if label_fits(end - start, size) {
+                edge_labels.push(Some(label(&painter, middle, &icons, length, hovered)));
+                continue;
+            }
+            // Labels of short edges would pile up on each other and on the
+            // edges themselves.
+            edge_labels.push(None);
+            if hovered {
+                let along = (end - start).normalized();
+                let across = match along.rot90() {
+                    across if across.dot(middle - center) < 0.0 => -across,
+                    across => across,
+                };
+                let reach = (size.x * across.x.abs() + size.y * across.y.abs()) / 2.0;
+                let beside = middle + across * (reach + LABEL_ASIDE_GAP);
+                aside = Some((beside, icons, length));
+            }
+        }
+        if let Some((beside, icons, length)) = aside {
+            // Not kept as a label to act on: it would cover the edges around.
+            label(&painter, beside, &icons, length, true);
         }
         self.edge_labels = edge_labels;
         self.angle_labels.clear();
@@ -454,7 +486,7 @@ impl Canvas {
             return on_angle;
         }
         (self.edge_labels.iter())
-            .position(|label| label.contains(pointer))
+            .position(|label| label.is_some_and(|label| label.contains(pointer)))
             .or_else(|| closest_edge(outline, self.view, canvas, pointer).map(|(edge, _)| edge))
             .map(Hit::Edge)
     }
@@ -972,6 +1004,44 @@ impl Icon {
     }
 }
 
+/// The size a [`label`] takes, background included.
+fn label_size(
+    painter: &egui::Painter,
+    icons: &[(Icon, egui::Color32)],
+    text: &Text,
+    hovered: bool,
+) -> egui::Vec2 {
+    let grown = |size: f32| match hovered {
+        true => size + HOVERED_LABEL_GROWTH,
+        false => size,
+    };
+    let font = egui::FontId::proportional(grown(LABEL_FONT_SIZE));
+    let galley = painter.layout_no_wrap(text.text.clone(), font, text.color);
+    let icon_size = grown(ICON_SIZE);
+    let icons_width = icons.len() as f32 * (icon_size + ICON_GAP);
+    let icons_height = match icons.is_empty() {
+        true => 0.0,
+        false => icon_size,
+    };
+    egui::vec2(
+        icons_width + galley.size().x,
+        galley.size().y.max(icons_height),
+    ) + egui::Vec2::splat(2.0 * LABEL_PADDING)
+}
+
+/// Whether a label of `size` centered on an edge leaves enough of it visible
+/// on both sides, `edge` going from one end to the other on screen.
+fn label_fits(edge: egui::Vec2, size: egui::Vec2) -> bool {
+    let length = edge.length();
+    if length <= 0.0 {
+        return false;
+    }
+    // The part of the edge under the label: across its width for an edge
+    // rather horizontal, across its height for one rather vertical.
+    let covered = (size.x * length / edge.x.abs()).min(size.y * length / edge.y.abs());
+    length >= covered + 2.0 * LABEL_END_GAP
+}
+
 /// Draw a label centered on `center`, on an opaque background to stay readable
 /// over the outline: the icons of the pins, if any, then a text.
 ///
@@ -1001,7 +1071,7 @@ fn label(
         galley.size().y.max(icons_height),
     );
     let rect = egui::Rect::from_center_size(center, size);
-    let background = rect.expand(3.0);
+    let background = rect.expand(LABEL_PADDING);
     painter.rect_filled(background, 3.0, BACKGROUND);
     if hovered {
         painter.rect_stroke(background, 3.0, (1.0, HIGHLIGHT), egui::StrokeKind::Outside);
@@ -1101,7 +1171,7 @@ impl Canvas {
 
     /// The center of the label of an edge, as of the last frame.
     pub fn edge_label_on_screen(&self, index: usize) -> egui::Pos2 {
-        self.edge_labels[index].center()
+        (self.edge_labels[index].expect("the edge is long enough for a label")).center()
     }
 }
 
@@ -1391,11 +1461,54 @@ mod tests {
     }
 
     #[test]
+    fn a_label_needs_an_edge_longer_than_itself() {
+        let size = egui::vec2(100.0, 20.0);
+        assert!(label_fits(egui::vec2(130.0, 0.0), size));
+        assert!(!label_fits(egui::vec2(110.0, 0.0), size));
+        // Across a vertical edge, only the height of the label counts.
+        assert!(label_fits(egui::vec2(0.0, -50.0), size));
+        assert!(!label_fits(egui::vec2(0.0, 30.0), size));
+        // A slanted edge is crossed over the shortest way.
+        assert!(label_fits(egui::vec2(60.0, 60.0), size));
+        assert!(!label_fits(egui::vec2(20.0, 20.0), size));
+        assert!(!label_fits(egui::Vec2::ZERO, size));
+    }
+
+    #[test]
+    fn a_short_edge_has_no_label_to_act_on() {
+        let mut tested = canvas();
+        // A notch of 20 mm in the middle of the first wall.
+        let outline = &mut tested.state_mut().outline;
+        let (start, end) = (outline.corners[0].position, outline.corners[1].position);
+        let along = |ratio: f64, offset: f64| {
+            let length = (end.x - start.x).hypot(end.y - start.y);
+            let (x, y) = ((end.x - start.x) / length, (end.y - start.y) / length);
+            Point::new(
+                start.x + x * length * ratio - y * offset,
+                start.y + y * length * ratio + x * offset,
+            )
+        };
+        outline.insert_corner(0, along(0.5, 0.0));
+        outline.insert_corner(1, along(0.5, 20.0));
+        tested.run();
+        let labels = &tested.state().canvas.edge_labels;
+        assert!(labels[0].is_some());
+        assert!(labels[1].is_none());
+
+        // Hovering it shows its length, beside it.
+        let (from, to) = (corner(&tested, 1), corner(&tested, 2));
+        tested.event(egui::Event::PointerMoved(from + (to - from) / 2.0));
+        tested.run();
+        assert!(tested.state().canvas.edge_labels[1].is_none());
+    }
+
+    #[test]
     fn a_label_grows_under_the_pointer() {
         let mut tested = canvas();
         let (hovered, other) = (2, 3);
-        let width =
-            |tested: &Tested, index: usize| tested.state().canvas.edge_labels[index].width();
+        let width = |tested: &Tested, index: usize| {
+            tested.state().canvas.edge_labels[index].unwrap().width()
+        };
         let before = (width(&tested, hovered), width(&tested, other));
         let at = edge_label(&tested, hovered);
         tested.event(egui::Event::PointerMoved(at));
