@@ -26,6 +26,9 @@ const BACKGROUND: egui::Color32 = egui::Color32::from_gray(34);
 const GRID_MINOR: egui::Color32 = egui::Color32::from_gray(41);
 const GRID_MAJOR: egui::Color32 = egui::Color32::from_gray(50);
 const OUTLINE: egui::Color32 = egui::Color32::from_gray(215);
+/// Color of an edge whose length and direction are both set by the pins: a
+/// muted green, to tell it apart without drawing the eye.
+const CONSTRAINED: egui::Color32 = egui::Color32::from_rgb(140, 190, 160);
 const LABEL: egui::Color32 = egui::Color32::from_gray(170);
 /// Color of the pins that hold.
 const PIN: egui::Color32 = egui::Color32::from_gray(240);
@@ -60,8 +63,6 @@ const EDGE_WIDTH: f32 = 2.0;
 const HOVERED_EDGE_GROWTH: f32 = 2.0;
 /// How much bigger the text or the icon of a label is under the pointer.
 const HOVERED_LABEL_GROWTH: f32 = 2.0;
-/// Width of an edge whose length and direction are both set by the pins.
-const CONSTRAINED_EDGE_WIDTH: f32 = 4.0;
 
 #[derive(Default)]
 pub struct Canvas {
@@ -386,18 +387,16 @@ impl Canvas {
         // Each edge is its own segment: joined as a path, two edges meeting at
         // a sharp angle would get a miter reaching far beyond their corner.
         for (index, (&start, &end)) in edges().enumerate() {
-            let width = match constrained_edges.get(index) {
-                Some(true) => CONSTRAINED_EDGE_WIDTH,
-                _ => EDGE_WIDTH,
-            };
+            let is_constrained = constrained_edges.get(index) == Some(&true);
             let is_hovered = hovered == Some(Hit::Edge(index));
             let width = match is_hovered {
-                true => width + HOVERED_EDGE_GROWTH,
-                false => width,
+                true => EDGE_WIDTH + HOVERED_EDGE_GROWTH,
+                false => EDGE_WIDTH,
             };
             let color = match conflict {
                 _ if is_hovered => HIGHLIGHT,
                 Some(conflict) if conflict.has_edge(index) => CONFLICT,
+                _ if is_constrained => CONSTRAINED,
                 _ => OUTLINE,
             };
             painter.line_segment([start, end], (width, color));
