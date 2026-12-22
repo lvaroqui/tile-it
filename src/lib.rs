@@ -4,6 +4,11 @@ use std::{fs, io, path::Path};
 
 use serde::{Deserialize, Serialize};
 
+pub mod legacy;
+mod versioned;
+
+pub use versioned::VersionedFloorPlan;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -17,6 +22,11 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// The shape of a room to tile.
 ///
 /// Placeholder: for now a floor plan is only a description.
+///
+/// This is always the latest schema. It is never serialized bare, but wrapped
+/// in a [`VersionedFloorPlan`]. Once the app is released, a change that breaks
+/// its serialized form needs a new schema version, see [`legacy`]. Until then
+/// the first version is edited in place.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FloorPlan {
     pub description: String,
@@ -30,11 +40,13 @@ impl FloorPlan {
     }
 
     pub fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string_pretty(self)?)
+        let versioned = VersionedFloorPlan::from(self.clone());
+        Ok(serde_json::to_string_pretty(&versioned)?)
     }
 
     pub fn from_json(json: &str) -> Result<Self> {
-        Ok(serde_json::from_str(json)?)
+        let versioned: VersionedFloorPlan = serde_json::from_str(json)?;
+        Ok(versioned.into_latest())
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
@@ -75,11 +87,30 @@ mod tests {
         assert_eq!(loaded.unwrap(), plan);
     }
 
+    /// Pins the on-disk format: once the app is released, this exact file must
+    /// stay loadable forever.
     #[test]
-    fn invalid_json_is_an_error() {
-        assert!(matches!(
-            FloorPlan::from_json("{\"nope\": 1}"),
-            Err(Error::Json(_))
-        ));
+    fn loads_a_v1_file() {
+        let plan = FloorPlan::from_json(r#"{"version": "V1", "description": "Kitchen"}"#).unwrap();
+        assert_eq!(plan.description, "Kitchen");
+    }
+
+    #[test]
+    fn saves_the_latest_version() {
+        let json: serde_json::Value =
+            serde_json::from_str(&FloorPlan::dummy().to_json().unwrap()).unwrap();
+        assert_eq!(json["version"], "V1");
+    }
+
+    #[test]
+    fn rejects_an_unversioned_file() {
+        let result = FloorPlan::from_json(r#"{"description": "Kitchen"}"#);
+        assert!(matches!(result, Err(Error::Json(_))));
+    }
+
+    #[test]
+    fn rejects_an_unknown_version() {
+        let result = FloorPlan::from_json(r#"{"version": "V999", "description": "Kitchen"}"#);
+        assert!(matches!(result, Err(Error::Json(_))));
     }
 }
