@@ -4,12 +4,16 @@ use std::{fs, io, path::Path};
 
 use serde::{Deserialize, Serialize};
 
+mod floor;
+mod geometry;
 pub mod legacy;
 mod outline;
 mod solver;
 mod versioned;
 
-pub use outline::{Corner, Edge, Orientation, Outline, Point, Rotation};
+pub use floor::Region;
+pub use geometry::{Point, Vector};
+pub use outline::{Corner, Edge, Orientation, Outline, Rotation};
 pub use solver::{Conflict, Pin};
 pub use versioned::VersionedFloorPlan;
 
@@ -49,6 +53,7 @@ impl FloorPlan {
         corners[0].edge = Edge {
             length: Some(4000.0),
             orientation: Some(Orientation::Horizontal),
+            ..Edge::default()
         };
         corners[1].edge.orientation = Some(Orientation::Vertical);
         corners[3].angle = Some(270.0);
@@ -130,6 +135,7 @@ mod tests {
         corners[0].edge = Edge {
             length: Some(1000.0),
             orientation: Some(Orientation::Horizontal),
+            ..Edge::default()
         };
         let expected = FloorPlan {
             outline: Outline { corners },

@@ -2,20 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// A position on the floor, in millimeters.
-///
-/// `x` grows to the right and `y` downward, as on screen.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Point {
-    pub x: f64,
-    pub y: f64,
-}
-
-impl Point {
-    pub const fn new(x: f64, y: f64) -> Self {
-        Self { x, y }
-    }
-}
+use crate::geometry::{self, Point, Vector};
 
 /// A closed loop of corners.
 ///
@@ -62,6 +49,13 @@ pub struct Edge {
     /// Pinned orientation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orientation: Option<Orientation>,
+    /// How far from this edge the flooring stops, in millimeters toward the
+    /// inside of the room. Negative when it goes past the edge, as under a
+    /// piece of furniture. `None` for the gap left along any edge.
+    ///
+    /// This does not constrain the outline: see [`Outline::floor`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inset: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,18 +158,19 @@ impl Outline {
             });
             ((min + max) / 2.0).round()
         };
-        let center_x = middle(&mut positions().map(|position| position.x));
-        let center_y = middle(&mut positions().map(|position| position.y));
+        let center = Point::new(
+            middle(&mut positions().map(|position| position.x)),
+            middle(&mut positions().map(|position| position.y)),
+        );
 
         for corner in &mut self.corners {
-            let (x, y) = (corner.position.x - center_x, corner.position.y - center_y);
-            // `y` grows downward, so clockwise on screen takes `x` to `y`.
-            let (x, y) = match rotation {
-                Rotation::Clockwise => (-y, x),
-                Rotation::Counterclockwise => (y, -x),
-                Rotation::Half => (-x, -y),
-            };
-            corner.position = Point::new(center_x + x, center_y + y);
+            let from_center = corner.position - center;
+            corner.position = center
+                + match rotation {
+                    Rotation::Clockwise => from_center.perpendicular(),
+                    Rotation::Counterclockwise => -from_center.perpendicular(),
+                    Rotation::Half => -from_center,
+                };
             if rotation != Rotation::Half {
                 corner.edge.orientation = corner.edge.orientation.map(Orientation::turned);
             }
@@ -183,7 +178,7 @@ impl Outline {
     }
 
     /// Position of a corner, with the index wrapping around the loop.
-    fn position(&self, index: usize) -> Point {
+    pub(crate) fn position(&self, index: usize) -> Point {
         self.corners[index % self.corners.len()].position
     }
 
@@ -193,9 +188,9 @@ impl Outline {
     ///
     /// If `index` is out of bounds.
     pub fn edge_length(&self, index: usize) -> f64 {
-        let start = self.corners[index].position;
-        let end = self.position(index + 1);
-        (end.x - start.x).hypot(end.y - start.y)
+        self.corners[index]
+            .position
+            .distance(self.position(index + 1))
     }
 
     /// Current angle of the corner at `index`, in degrees in `[0, 360)`,
@@ -206,12 +201,9 @@ impl Outline {
     /// If `index` is out of bounds.
     pub fn corner_angle(&self, index: usize) -> f64 {
         let corner = self.corners[index].position;
-        let previous = self.position(index + self.corners.len() - 1);
-        let next = self.position(index + 1);
-        let (to_previous_x, to_previous_y) = (previous.x - corner.x, previous.y - corner.y);
-        let (to_next_x, to_next_y) = (next.x - corner.x, next.y - corner.y);
-        let cross = to_next_x * to_previous_y - to_next_y * to_previous_x;
-        let dot = to_next_x * to_previous_x + to_next_y * to_previous_y;
+        let to_previous = self.position(index + self.corners.len() - 1) - corner;
+        let to_next = self.position(index + 1) - corner;
+        let (cross, dot) = (to_next.cross(to_previous), to_next.dot(to_previous));
         // The cross product gives the angle on the left of the path: which side
         // is inside the room depends on the winding.
         let angle = (cross * self.signed_area().signum())
@@ -220,15 +212,43 @@ impl Outline {
         angle.rem_euclid(360.0)
     }
 
+    /// The vector of length one across the edge leaving the corner at `index`,
+    /// pointing inside the room. An edge without length has none.
+    ///
+    /// # Panics
+    ///
+    /// If `index` is out of bounds.
+    pub fn edge_inward(&self, index: usize) -> Option<Vector> {
+        let along = (self.position(index + 1) - self.corners[index].position).normalized()?;
+        Some(along.perpendicular() * self.signed_area().signum())
+    }
+
+    /// The vector of length one pointing inside the room from the corner at
+    /// `index`, halfway between its two edges. A corner with an edge without
+    /// length has none.
+    ///
+    /// # Panics
+    ///
+    /// If `index` is out of bounds.
+    pub fn corner_inward(&self, index: usize) -> Option<Vector> {
+        let corner = self.corners[index].position;
+        let to_previous = (self.position(index + self.corners.len() - 1) - corner).normalized()?;
+        let to_next = (self.position(index + 1) - corner).normalized()?;
+        let inside = self.edge_inward(index)?;
+        let bisector = to_previous + to_next;
+        Some(match bisector.normalized() {
+            // The bisector is outside of the room at a reflex corner.
+            Some(unit) if bisector.length() >= 1e-3 && unit.dot(inside) < 0.0 => -unit,
+            Some(unit) if bisector.length() >= 1e-3 => unit,
+            // The edges are in line.
+            _ => inside,
+        })
+    }
+
     /// Area by the shoelace formula, whose sign gives the winding of the loop.
     pub(crate) fn signed_area(&self) -> f64 {
-        let doubled: f64 = (0..self.corners.len())
-            .map(|index| {
-                let (start, end) = (self.position(index), self.position(index + 1));
-                start.x * end.y - end.x * start.y
-            })
-            .sum();
-        doubled / 2.0
+        let positions: Vec<Point> = self.corners.iter().map(|corner| corner.position).collect();
+        geometry::signed_area(&positions)
     }
 }
 
@@ -275,6 +295,36 @@ mod tests {
     }
 
     #[test]
+    fn inward_vectors_point_inside_the_room_whatever_the_winding() {
+        let mut outline = l_shape();
+        for _ in 0..2 {
+            let top = outline
+                .corners
+                .iter()
+                .position(|corner| corner.position == Point::new(0.0, 0.0));
+            let reflex = (outline.corners.iter())
+                .position(|corner| corner.position == Point::new(2500.0, 2000.0));
+            let (top, reflex) = (top.unwrap(), reflex.unwrap());
+            let diagonal = 0.5_f64.sqrt();
+            let inward = outline.corner_inward(top).unwrap();
+            assert_close(inward.x, diagonal);
+            assert_close(inward.y, diagonal);
+            // Away from the notch, at the corner going around it.
+            let inward = outline.corner_inward(reflex).unwrap();
+            assert_close(inward.x, -diagonal);
+            assert_close(inward.y, -diagonal);
+            for index in 0..outline.corners.len() {
+                let start = outline.corners[index].position;
+                let middle = start + (outline.position(index + 1) - start) * 0.5;
+                let inside = middle + outline.edge_inward(index).unwrap() * 100.0;
+                assert!((0.0..=4000.0).contains(&inside.x) && (0.0..=3000.0).contains(&inside.y));
+                assert!(!(inside.x > 2500.0 && inside.y > 2000.0), "{inside:?}");
+            }
+            outline.corners.reverse();
+        }
+    }
+
+    #[test]
     fn corner_angles_do_not_depend_on_the_winding() {
         let mut outline = l_shape();
         outline.corners.reverse();
@@ -291,6 +341,7 @@ mod tests {
             corner.edge = Edge {
                 length: Some(1.0),
                 orientation: Some(Orientation::Horizontal),
+                inset: Some(-50.0),
             };
         }
         outline

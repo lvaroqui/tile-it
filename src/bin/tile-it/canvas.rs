@@ -1,7 +1,7 @@
 //! The canvas the outline of the room is drawn and edited on.
 
 use eframe::egui;
-use tile_it::{Edge, Orientation, Outline, Pin, Point};
+use tile_it::{Edge, Orientation, Outline, Pin, Point, Vector};
 
 /// Space kept free around the outline when fitting it to the canvas.
 const MARGIN: f32 = 48.0;
@@ -101,7 +101,7 @@ struct EdgeDrag {
     /// Where the ends of the edge were then.
     ends: [Point; 2],
     /// The direction the edge moves in, of length one.
-    normal: (f64, f64),
+    normal: Vector,
 }
 
 /// What is under the pointer, corners aside.
@@ -448,10 +448,14 @@ impl Canvas {
         }
         self.edge_labels = edge_labels;
         self.angle_labels.clear();
-        let inward = inward_directions(&on_screen);
         for (index, corner) in outline.corners.iter().enumerate() {
             if let Some(angle) = corner.angle {
-                let center = on_screen[index] + inward[index] * ANGLE_LABEL_DISTANCE;
+                // The scale aside, directions are the same on the floor and on
+                // screen.
+                let inward = (outline.corner_inward(index)).map_or(egui::Vec2::ZERO, |inward| {
+                    egui::vec2(inward.x as f32, inward.y as f32)
+                });
+                let center = on_screen[index] + inward * ANGLE_LABEL_DISTANCE;
                 let color = pin_color(Pin::Angle(index));
                 let angle = Text::bold(degrees(angle), color);
                 let hovered = hovered == Some(Hit::Angle(index));
@@ -666,14 +670,13 @@ impl Canvas {
                     return None;
                 };
                 let ends = [edge, (edge + 1) % count].map(|index| outline.corners[index].position);
-                let along = (ends[1].x - ends[0].x, ends[1].y - ends[0].y);
-                let length = along.0.hypot(along.1);
                 // An edge without length has no direction to move across.
-                (length > 0.0).then(|| EdgeDrag {
+                let along = (ends[1] - ends[0]).normalized()?;
+                Some(EdgeDrag {
                     edge,
                     grabbed: view.to_floor(pressed_at, canvas),
                     ends,
-                    normal: (-along.1 / length, along.0 / length),
+                    normal: along.perpendicular(),
                 })
             });
         }
@@ -688,18 +691,14 @@ impl Canvas {
             return;
         };
         let pointer = view.to_floor(pointer, canvas);
-        let (normal_x, normal_y) = drag.normal;
         // Snapped to the millimeter, as the corners are.
-        let offset = ((pointer.x - drag.grabbed.x) * normal_x
-            + (pointer.y - drag.grabbed.y) * normal_y)
-            .round();
+        let offset = drag.normal * (pointer - drag.grabbed).dot(drag.normal).round();
         for (end, start) in [drag.edge, (drag.edge + 1) % count]
             .into_iter()
             .zip(drag.ends)
         {
             if let Some(corner) = outline.corners.get_mut(end) {
-                corner.position =
-                    Point::new(start.x + offset * normal_x, start.y + offset * normal_y);
+                corner.position = start + offset;
                 self.held_corners.push(end);
             }
         }
@@ -895,35 +894,6 @@ fn millimeters(length: f64) -> String {
 
 fn degrees(angle: f64) -> String {
     format!("{}°", rounded(angle))
-}
-
-/// For each corner, the direction pointing inside the room between its two
-/// edges, on screen.
-fn inward_directions(corners: &[egui::Pos2]) -> Vec<egui::Vec2> {
-    let at = |index: usize| corners[index % corners.len()];
-    let area: f32 = (0..corners.len())
-        .map(|index| at(index).x * at(index + 1).y - at(index + 1).x * at(index).y)
-        .sum();
-    (0..corners.len())
-        .map(|index| {
-            let corner = at(index);
-            let to_previous = (at(index + corners.len() - 1) - corner).normalized();
-            let to_next = (at(index + 1) - corner).normalized();
-            // The inside of the room is on this side of the edge leaving the
-            // corner.
-            let inside = egui::vec2(-to_next.y, to_next.x) * area.signum();
-            let bisector = to_previous + to_next;
-            if bisector.length() < 1e-3 {
-                // The edges are aligned.
-                inside
-            } else if bisector.dot(inside) < 0.0 {
-                // The corner is reflex.
-                -bisector.normalized()
-            } else {
-                bisector.normalized()
-            }
-        })
-        .collect()
 }
 
 /// A text of a label.
@@ -1482,12 +1452,8 @@ mod tests {
         let outline = &mut tested.state_mut().outline;
         let (start, end) = (outline.corners[0].position, outline.corners[1].position);
         let along = |ratio: f64, offset: f64| {
-            let length = (end.x - start.x).hypot(end.y - start.y);
-            let (x, y) = ((end.x - start.x) / length, (end.y - start.y) / length);
-            Point::new(
-                start.x + x * length * ratio - y * offset,
-                start.y + y * length * ratio + x * offset,
-            )
+            let across = (end - start).normalized().unwrap().perpendicular();
+            start + (end - start) * ratio + across * offset
         };
         outline.insert_corner(0, along(0.5, 0.0));
         outline.insert_corner(1, along(0.5, 20.0));

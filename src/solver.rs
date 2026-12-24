@@ -163,10 +163,7 @@ impl System {
         DVector::from_iterator(
             self.equations.len(),
             self.equations.iter().map(|pin| match *pin {
-                Equation::Length { start, end, length } => {
-                    let (start, end) = (at(start), at(end));
-                    (end.x - start.x).hypot(end.y - start.y) - length
-                }
+                Equation::Length { start, end, length } => at(start).distance(at(end)) - length,
                 Equation::Orientation {
                     start,
                     end,
@@ -176,8 +173,7 @@ impl System {
                     // are from being level: closing that distance would
                     // rather flatten an edge far from its orientation than
                     // turn it.
-                    let (start, end) = (at(start), at(end));
-                    let direction = (end.y - start.y).atan2(end.x - start.x);
+                    let direction = (at(end) - at(start)).angle();
                     let error = direction - pinned_direction(orientation);
                     // Either way along the orientation is as good.
                     let half_turn = std::f64::consts::PI;
@@ -190,8 +186,8 @@ impl System {
                     radians,
                 } => {
                     let (previous, corner, next) = (at(previous), at(corner), at(next));
-                    let to_previous = (previous.y - corner.y).atan2(previous.x - corner.x);
-                    let to_next = (next.y - corner.y).atan2(next.x - corner.x);
+                    let to_previous = (previous - corner).angle();
+                    let to_next = (next - corner).angle();
                     let angle = self.winding * (to_previous - to_next);
                     // The shortest way around the circle to the pinned angle.
                     let error = angle - radians;
@@ -234,11 +230,7 @@ impl System {
     fn collapses(&self, start: &Coordinates, solved: &Coordinates) -> bool {
         let count = start.len() / 2;
         let length = |coordinates: &Coordinates, index: usize| {
-            let (start, end) = (
-                point(coordinates, index),
-                point(coordinates, (index + 1) % count),
-            );
-            (end.x - start.x).hypot(end.y - start.y)
+            point(coordinates, index).distance(point(coordinates, (index + 1) % count))
         };
         (0..count).any(|index| length(solved, index) < COLLAPSE * length(start, index))
     }
@@ -313,22 +305,20 @@ impl System {
             };
             match *pin {
                 Equation::Length { start, end, .. } => {
-                    let (dx, dy) = (at(end).x - at(start).x, at(end).y - at(start).y);
-                    let length = dx.hypot(dy);
                     // A zero-length edge has no direction to grow along.
-                    if length > 0.0 {
-                        add(end, dx / length, dy / length);
-                        add(start, -dx / length, -dy / length);
+                    if let Some(along) = (at(end) - at(start)).normalized() {
+                        add(end, along.x, along.y);
+                        add(start, -along.x, -along.y);
                     }
                 }
                 Equation::Orientation { start, end, .. } => {
-                    let (dx, dy) = (at(end).x - at(start).x, at(end).y - at(start).y);
-                    let squared_length = dx * dx + dy * dy;
+                    let along = at(end) - at(start);
+                    let squared_length = along.dot(along);
                     // A zero-length edge has no direction to turn.
                     if squared_length > 0.0 {
-                        let factor = self.angle_scale / squared_length;
-                        add(end, -dy * factor, dx * factor);
-                        add(start, dy * factor, -dx * factor);
+                        let turn = along.perpendicular() * (self.angle_scale / squared_length);
+                        add(end, turn.x, turn.y);
+                        add(start, -turn.x, -turn.y);
                     }
                 }
                 Equation::Angle {
@@ -340,20 +330,20 @@ impl System {
                     // The direction of a vector turns, per unit of move of its
                     // end, by its perpendicular over its squared length.
                     let turn_of = |end: usize, sign: f64| {
-                        let (dx, dy) = (at(end).x - at(corner).x, at(end).y - at(corner).y);
-                        let squared_length = dx * dx + dy * dy;
+                        let along = at(end) - at(corner);
+                        let squared_length = along.dot(along);
                         let factor = if squared_length > 0.0 {
                             sign * self.winding * self.angle_scale / squared_length
                         } else {
                             0.0
                         };
-                        (-dy * factor, dx * factor)
+                        along.perpendicular() * factor
                     };
-                    let (previous_x, previous_y) = turn_of(previous, 1.0);
-                    let (next_x, next_y) = turn_of(next, -1.0);
-                    add(previous, previous_x, previous_y);
-                    add(next, next_x, next_y);
-                    add(corner, -previous_x - next_x, -previous_y - next_y);
+                    let (previous_turn, next_turn) = (turn_of(previous, 1.0), turn_of(next, -1.0));
+                    let corner_turn = -(previous_turn + next_turn);
+                    add(previous, previous_turn.x, previous_turn.y);
+                    add(next, next_turn.x, next_turn.y);
+                    add(corner, corner_turn.x, corner_turn.y);
                 }
             }
         }
