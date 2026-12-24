@@ -39,7 +39,8 @@
         },
         "edge": {
           "length": 691.0,
-          "orientation": "Horizontal"
+          "orientation": "Horizontal",
+          "inset": -40.0
         }
       },
       {
@@ -49,7 +50,8 @@
         },
         "edge": {
           "length": 20.0,
-          "orientation": "Vertical"
+          "orientation": "Vertical",
+          "inset": -40.0
         }
       },
       {
@@ -59,7 +61,8 @@
         },
         "edge": {
           "length": 65.0,
-          "orientation": "Horizontal"
+          "orientation": "Horizontal",
+          "inset": -40.0
         }
       },
       {
@@ -69,7 +72,8 @@
         },
         "edge": {
           "length": 603.0,
-          "orientation": "Vertical"
+          "orientation": "Vertical",
+          "inset": -40.0
         }
       },
       {
@@ -79,7 +83,8 @@
         },
         "edge": {
           "length": 1625.0,
-          "orientation": "Horizontal"
+          "orientation": "Horizontal",
+          "inset": -40.0
         }
       },
       {
@@ -89,17 +94,19 @@
         },
         "edge": {
           "length": 1780.0,
-          "orientation": "Vertical"
+          "orientation": "Vertical",
+          "inset": -40.0
         }
       },
       {
         "position": {
           "x": 3326.6466964277697,
-          "y": -1842.1975777707457
+          "y": -1842.1975777707455
         },
         "edge": {
           "length": 70.0,
-          "orientation": "Horizontal"
+          "orientation": "Horizontal",
+          "inset": -40.0
         }
       },
       {
@@ -109,7 +116,8 @@
         },
         "edge": {
           "length": 20.0,
-          "orientation": "Vertical"
+          "orientation": "Vertical",
+          "inset": -40.0
         }
       },
       {
@@ -119,7 +127,8 @@
         },
         "edge": {
           "length": 1017.0,
-          "orientation": "Horizontal"
+          "orientation": "Horizontal",
+          "inset": -40.0
         }
       },
       {
@@ -129,7 +138,8 @@
         },
         "edge": {
           "length": 20.0,
-          "orientation": "Vertical"
+          "orientation": "Vertical",
+          "inset": -40.0
         }
       },
       {
@@ -139,7 +149,8 @@
         },
         "edge": {
           "length": 70.0,
-          "orientation": "Horizontal"
+          "orientation": "Horizontal",
+          "inset": -40.0
         }
       },
       {
@@ -149,7 +160,8 @@
         },
         "edge": {
           "length": 850.0,
-          "orientation": "Vertical"
+          "orientation": "Vertical",
+          "inset": -40.0
         }
       },
       {
@@ -159,17 +171,19 @@
         },
         "edge": {
           "length": 1200.0,
-          "orientation": "Horizontal"
+          "orientation": "Horizontal",
+          "inset": -40.0
         }
       },
       {
         "position": {
           "x": 1249.6466964276497,
-          "y": -992.1975777701973
+          "y": -992.1975777701972
         },
         "edge": {
           "length": 70.0,
-          "orientation": "Vertical"
+          "orientation": "Vertical",
+          "inset": -40.0
         }
       },
       {
@@ -179,7 +193,8 @@
         },
         "edge": {
           "length": 20.0,
-          "orientation": "Horizontal"
+          "orientation": "Horizontal",
+          "inset": -40.0
         }
       },
       {
@@ -189,7 +204,8 @@
         },
         "edge": {
           "length": 372.0,
-          "orientation": "Vertical"
+          "orientation": "Vertical",
+          "inset": -40.0
         }
       },
       {

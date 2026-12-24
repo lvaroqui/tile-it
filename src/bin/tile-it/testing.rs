@@ -47,6 +47,18 @@ pub fn double_click<State>(tested: &mut Harness<'_, State>, pos: egui::Pos2) {
     tested.run();
 }
 
+/// Click with the primary button while `modifiers` are held.
+pub fn click_with<State>(
+    tested: &mut Harness<'_, State>,
+    pos: egui::Pos2,
+    modifiers: egui::Modifiers,
+) {
+    tested.event(egui::Event::ModifiersChanged(modifiers));
+    click(tested, pos, egui::PointerButton::Primary);
+    tested.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    tested.run();
+}
+
 pub fn right_click<State>(tested: &mut Harness<'_, State>, pos: egui::Pos2) {
     click(tested, pos, egui::PointerButton::Secondary);
     tested.run();

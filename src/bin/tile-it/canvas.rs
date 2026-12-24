@@ -38,6 +38,8 @@ const FLOOR_BORDER: egui::Color32 = egui::Color32::from_gray(120);
 const FLOOR_DASHES: (f32, f32) = (6.0, 4.0);
 /// Gap the flooring leaves along the edges that do not set their own.
 const DEFAULT_INSET: f64 = 0.0;
+/// Color of the selected edges, apart from the blue of what is hovered.
+const SELECTED: egui::Color32 = egui::Color32::from_rgb(240, 180, 80);
 const LABEL: egui::Color32 = egui::Color32::from_gray(170);
 /// Color of the pins that hold.
 const PIN: egui::Color32 = egui::Color32::from_gray(240);
@@ -98,8 +100,14 @@ pub struct Canvas {
     angle_labels: Vec<(usize, egui::Rect)>,
     /// What the context menu of the canvas was opened on.
     menu: Option<Hit>,
-    /// The pinned length or angle being typed.
+    /// The value being typed.
     editor: Option<Editor>,
+    /// The selected edges, the last one selected at the end: what the menu of
+    /// an edge acts on.
+    selection: Vec<usize>,
+    /// How many corners the outline had when the edges were selected: they are
+    /// other edges once corners come or go.
+    selected_among: usize,
 }
 
 /// An edge following the pointer across its direction.
@@ -121,30 +129,111 @@ enum Hit {
     Angle(usize),
 }
 
-/// The field a pinned length or angle is typed in.
+/// What a value typed in the editor sets.
+#[derive(Clone, PartialEq)]
+enum Target {
+    /// A pinned length or angle.
+    Pin(Pin),
+    /// The inset of some edges: how far from them the flooring stops, or how
+    /// far past them it goes when `under`.
+    Inset { edges: Vec<usize>, under: bool },
+}
+
+impl Target {
+    /// Above the field, the unit after it, and the button taking the value
+    /// away.
+    fn texts(&self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Pin(Pin::Angle(_)) => ("Lock angle", "°", "Unlock"),
+            Self::Pin(_) => ("Lock length", "mm", "Unlock"),
+            Self::Inset { under: false, .. } => ("Gap to the flooring", "mm", "Default"),
+            Self::Inset { under: true, .. } => ("Flooring goes under by", "mm", "Default"),
+        }
+    }
+
+    /// The insets of the edges, where they still exist.
+    fn insets<'a>(
+        edges: &'a [usize],
+        outline: &'a mut Outline,
+    ) -> impl Iterator<Item = &'a mut Option<f64>> {
+        (outline.corners.iter_mut().enumerate())
+            .filter(|(index, _)| edges.contains(index))
+            .map(|(_, corner)| &mut corner.edge.inset)
+    }
+
+    /// Whether there is a value to take away.
+    fn is_set(&self, outline: &mut Outline) -> bool {
+        match self {
+            Self::Pin(pin) => pinned_value(outline, *pin).is_some_and(|pinned| pinned.is_some()),
+            Self::Inset { edges, .. } => Self::insets(edges, outline).any(|inset| inset.is_some()),
+        }
+    }
+
+    fn set(&self, outline: &mut Outline, value: Option<f64>) {
+        match self {
+            Self::Pin(pin) => {
+                if let Some(pinned) = pinned_value(outline, *pin) {
+                    *pinned = value;
+                }
+            }
+            Self::Inset { edges, under } => {
+                // Under an edge is a negative inset, but for no distance at all.
+                let value = value.map(|value| match under {
+                    true if value > 0.0 => -value,
+                    _ => value,
+                });
+                Self::insets(edges, outline).for_each(|inset| *inset = value);
+            }
+        }
+    }
+
+    /// The value the editor starts from: the one set, or failing that the
+    /// current one for a pin, and nothing for insets that are not all the same.
+    fn start(&self, outline: &mut Outline) -> Option<f64> {
+        match self {
+            Self::Pin(pin) => {
+                let current = match *pin {
+                    Pin::Length(index) => outline.edge_length(index),
+                    Pin::Angle(index) => outline.corner_angle(index),
+                    Pin::Orientation(_) => return None,
+                };
+                Some(pinned_value(outline, *pin)?.unwrap_or(current))
+            }
+            Self::Inset { edges, under } => {
+                let mut insets = Self::insets(edges, outline).map(|inset| *inset);
+                let first = insets.next()??;
+                let same = insets.all(|inset| inset == Some(first));
+                let of_this_kind = (first < 0.0) == *under;
+                (same && of_this_kind).then_some(first.abs())
+            }
+        }
+    }
+}
+
+/// The field a value is typed in.
 struct Editor {
-    /// The pin edited, a length or an angle.
-    pin: Pin,
+    target: Target,
     text: String,
     /// Whether it is yet to be shown, and to take the keyboard.
     opening: bool,
 }
 
 impl Editor {
-    /// The value typed, if it is one the pin can take.
+    /// The value typed, if it is one the target can take.
     fn value(&self) -> Option<f64> {
         let value: f64 = self.text.trim().replace(',', ".").parse().ok()?;
-        let valid = match self.pin {
-            Pin::Angle(_) => value > 0.0 && value < 360.0,
-            _ => value > 0.0 && value.is_finite(),
+        let valid = match self.target {
+            Target::Pin(Pin::Angle(_)) => value > 0.0 && value < 360.0,
+            Target::Pin(_) => value > 0.0 && value.is_finite(),
+            Target::Inset { .. } => value >= 0.0 && value.is_finite(),
         };
         valid.then_some(value)
     }
 
-    /// Pin the value typed, if any.
+    /// Set the value typed, if any.
     fn commit(&self, outline: &mut Outline) {
-        if let (Some(value), Some(pinned)) = (self.value(), pinned_value(outline, self.pin)) {
-            *pinned = Some(value);
+        if let Some(value) = self.value() {
+            self.target.set(outline, Some(value));
         }
     }
 }
@@ -291,6 +380,7 @@ impl Canvas {
         self.menu = None;
         self.dragged_edge = None;
         self.inserted_corner = None;
+        self.selection.clear();
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, outline: &mut Outline) {
@@ -298,27 +388,48 @@ impl Canvas {
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         let clicked_on = (response.interact_pointer_pos())
             .and_then(|pointer| self.hit(outline, canvas, pointer));
+        let modifiers = ui.input(|input| input.modifiers);
+        // Shift alone inserts corners.
+        let inserting = modifiers.shift && !modifiers.command;
+        if self.selected_among != outline.corners.len() {
+            self.selection.clear();
+            self.selected_among = outline.corners.len();
+        }
+        if response.clicked() && !inserting {
+            self.select(outline, clicked_on, modifiers);
+        }
+        let escaped = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        if escaped && self.editor.is_none() {
+            self.selection.clear();
+        }
         // A double click with shift is two corners inserted in a row.
-        if response.double_clicked() && !ui.input(|input| input.modifiers.shift) {
+        if response.double_clicked() && !modifiers.shift {
             match clicked_on {
-                Some(Hit::Edge(index)) => self.edit(outline, Pin::Length(index)),
-                Some(Hit::Angle(index)) => self.edit(outline, Pin::Angle(index)),
+                Some(Hit::Edge(index)) => self.edit(outline, Target::Pin(Pin::Length(index))),
+                Some(Hit::Angle(index)) => self.edit(outline, Target::Pin(Pin::Angle(index))),
                 None => self.zoom_to_fit(),
             }
         }
         if response.secondary_clicked() {
             self.menu = clicked_on;
+            // The menu of an edge is the one of the selection, which an edge
+            // out of it replaces.
+            if let Some(Hit::Edge(edge)) = clicked_on
+                && !self.selection.contains(&edge)
+            {
+                self.selection = vec![edge];
+            }
         }
         if let Some(hit) = self.menu {
             let mut edited = None;
-            response.context_menu(|ui| edited = menu(ui, outline, hit));
-            if let Some(pin) = edited {
-                self.edit(outline, pin);
+            response.context_menu(|ui| edited = menu(ui, outline, hit, &self.selection));
+            if let Some(target) = edited {
+                self.edit(outline, target);
             }
         }
         // Nothing shows as hovered while panning or inserting a corner.
         let hovered = (response.hover_pos())
-            .filter(|_| !response.dragged() && !ui.input(|input| input.modifiers.shift))
+            .filter(|_| !response.dragged() && !inserting)
             .and_then(|pointer| self.hit(outline, canvas, pointer));
         if let Some(Hit::Edge(index) | Hit::Angle(index)) = hovered
             && let Some(corner) = outline.corners.get(index)
@@ -326,7 +437,12 @@ impl Canvas {
             ui.set_cursor_icon(egui::CursorIcon::PointingHand);
             let status = match hovered {
                 Some(Hit::Edge(_)) => {
-                    lock_status(corner.edge.length, outline.edge_length(index), millimeters)
+                    let lock =
+                        lock_status(corner.edge.length, outline.edge_length(index), millimeters);
+                    match corner.edge.inset.map(inset_status) {
+                        Some(inset) => format!("{lock}\n{inset}"),
+                        None => lock,
+                    }
                 }
                 _ => lock_status(corner.angle, outline.corner_angle(index), degrees),
             };
@@ -405,6 +521,7 @@ impl Canvas {
             };
             let color = match conflict {
                 _ if is_hovered => HIGHLIGHT,
+                _ if self.selection.contains(&index) => SELECTED,
                 Some(conflict) if conflict.has_edge(index) => CONFLICT,
                 _ if is_constrained => CONSTRAINED,
                 _ => OUTLINE,
@@ -513,24 +630,45 @@ impl Canvas {
             .map(Hit::Edge)
     }
 
-    /// Open the editor on a pinned length or angle, starting from its value or
-    /// from the current one when it is not pinned.
-    fn edit(&mut self, outline: &mut Outline, pin: Pin) {
+    /// Select what was clicked: an edge alone, or with command one more or
+    /// one less, or with command and shift all those from the last one
+    /// selected. Anything else clicked without command selects nothing.
+    fn select(&mut self, outline: &Outline, clicked_on: Option<Hit>, modifiers: egui::Modifiers) {
+        let Some(Hit::Edge(edge)) = clicked_on else {
+            if !modifiers.command {
+                self.selection.clear();
+            }
+            return;
+        };
+        if !modifiers.command {
+            self.selection = vec![edge];
+        } else if !modifiers.shift {
+            match self.selection.iter().position(|&selected| selected == edge) {
+                Some(position) => drop(self.selection.remove(position)),
+                None => self.selection.push(edge),
+            }
+        } else {
+            let from = self.selection.last().copied().unwrap_or(edge);
+            for edge in run(outline, from, edge) {
+                self.selection.retain(|&selected| selected != edge);
+                self.selection.push(edge);
+            }
+        }
+    }
+
+    /// Open the editor on a value, starting from the one set if any.
+    fn edit(&mut self, outline: &mut Outline, target: Target) {
         // The value being typed elsewhere is kept.
         if let Some(editor) = self.editor.take() {
             editor.commit(outline);
         }
-        let current = match pin {
-            Pin::Length(index) => outline.edge_length(index),
-            Pin::Angle(index) => outline.corner_angle(index),
-            Pin::Orientation(_) => return,
-        };
-        let Some(pinned) = pinned_value(outline, pin) else {
+        if matches!(target, Target::Pin(Pin::Orientation(_))) {
             return;
-        };
+        }
+        let text = target.start(outline).map(rounded).unwrap_or_default();
         self.editor = Some(Editor {
-            pin,
-            text: rounded(pinned.unwrap_or(current)),
+            target,
+            text,
             opening: true,
         });
     }
@@ -542,18 +680,20 @@ impl Canvas {
             return;
         };
         let at = |index: usize| on_screen.get(index % on_screen.len().max(1)).copied();
-        let (anchor, unit, title) = match editor.pin {
-            Pin::Length(index) => (
-                at(index)
-                    .zip(at(index + 1))
-                    .map(|(start, end)| start + (end - start) / 2.0),
-                "mm",
-                "Lock length",
-            ),
-            Pin::Angle(index) => (at(index), "°", "Lock angle"),
-            Pin::Orientation(_) => (None, "", ""),
+        let middle = |edge: usize| {
+            at(edge)
+                .zip(at(edge + 1))
+                .map(|(start, end)| start + (end - start) / 2.0)
         };
-        let is_pinned = pinned_value(outline, editor.pin).is_some_and(|pinned| pinned.is_some());
+        let anchor = match &editor.target {
+            Target::Pin(Pin::Length(index)) => middle(*index),
+            Target::Pin(Pin::Angle(index)) => at(*index),
+            Target::Pin(Pin::Orientation(_)) => None,
+            // Under the edge the menu was opened on, the last one selected.
+            Target::Inset { edges, .. } => edges.last().and_then(|&edge| middle(edge)),
+        };
+        let (title, unit, erase) = editor.target.texts();
+        let is_set = editor.target.is_set(outline);
         let Some(anchor) = anchor else {
             self.editor = None;
             return;
@@ -588,7 +728,7 @@ impl Canvas {
                         entered = field.response.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter));
                         ui.label(unit);
-                        erased = is_pinned && ui.button("Unlock").clicked();
+                        erased = is_set && ui.button(erase).clicked();
                     });
                 });
             });
@@ -598,9 +738,7 @@ impl Canvas {
         let clicked_away = !editor.opening && area.response.clicked_elsewhere();
         editor.opening = false;
         if erased {
-            if let Some(pinned) = pinned_value(outline, editor.pin) {
-                *pinned = None;
-            }
+            editor.target.set(outline, None);
         } else if entered && editor.value().is_none() {
             // A value that cannot be pinned is left to be fixed.
             return;
@@ -632,7 +770,8 @@ impl Canvas {
         let (pointer, shift, pressed, down) = ui.input(|input| {
             (
                 input.pointer.latest_pos(),
-                input.modifiers.shift,
+                // With command, shift selects edges instead.
+                input.modifiers.shift && !input.modifiers.command,
                 input.pointer.primary_pressed(),
                 input.pointer.primary_down(),
             )
@@ -837,7 +976,7 @@ impl Canvas {
             return None;
         }
         if let Some(index) = edited_corner {
-            self.edit(outline, Pin::Angle(index));
+            self.edit(outline, Target::Pin(Pin::Angle(index)));
         }
         if let Some(index) = anchored_corner {
             outline.set_anchor(index);
@@ -1144,40 +1283,121 @@ fn edit_button(ui: &mut egui::Ui, name: &str) -> bool {
         .clicked()
 }
 
-/// The context menu of what was hit.
+/// What the tooltip of an edge tells of its inset.
+fn inset_status(inset: f64) -> String {
+    match inset < 0.0 {
+        true => format!("Flooring goes under by {}", millimeters(-inset)),
+        false => format!("Flooring stops {} away", millimeters(inset)),
+    }
+}
+
+/// The edges from `from` to `to` around the outline, the shorter way on the
+/// floor, ending by `to`.
+fn run(outline: &Outline, from: usize, to: usize) -> Vec<usize> {
+    let count = outline.corners.len();
+    if from >= count || to >= count {
+        return Vec::new();
+    }
+    let forward: Vec<usize> = (0..count)
+        .map(|step| (from + step) % count)
+        .take((to + count - from) % count + 1)
+        .collect();
+    let backward: Vec<usize> = (0..count)
+        .map(|step| (from + count - step) % count)
+        .take((from + count - to) % count + 1)
+        .collect();
+    let length =
+        |edges: &[usize]| -> f64 { edges.iter().map(|&edge| outline.edge_length(edge)).sum() };
+    match length(&forward) <= length(&backward) {
+        true => forward,
+        false => backward,
+    }
+}
+
+/// The context menu of what was hit, the one of an edge acting on all the
+/// `selection`, which it is part of.
 ///
-/// Returns the pin to open the editor on, if asked for.
-fn menu(ui: &mut egui::Ui, outline: &mut Outline, hit: Hit) -> Option<Pin> {
-    let (Hit::Edge(index) | Hit::Angle(index)) = hit;
-    let corner = outline.corners.get_mut(index)?;
+/// Returns what to open the editor on, if asked for.
+fn menu(ui: &mut egui::Ui, outline: &mut Outline, hit: Hit, selection: &[usize]) -> Option<Target> {
     match hit {
-        Hit::Edge(_) => {
-            if edit_button(ui, "Lock length…") {
-                return Some(Pin::Length(index));
-            }
-            if corner.edge.length.is_some() && ui.button("Unlock length").clicked() {
-                corner.edge.length = None;
-            }
-            ui.separator();
-            let pinned = &mut corner.edge.orientation;
-            for (orientation, name) in [
-                (None, "Free"),
-                (Some(Orientation::Horizontal), "Horizontal"),
-                (Some(Orientation::Vertical), "Vertical"),
-            ] {
-                if ui.radio(*pinned == orientation, name).clicked() {
-                    *pinned = orientation;
-                }
-            }
+        Hit::Edge(edge) => {
+            // The edge hit last, for the editor to open under it.
+            let edges: Vec<usize> = (selection.iter().copied())
+                .filter(|&selected| selected != edge && selected < outline.corners.len())
+                .chain((edge < outline.corners.len()).then_some(edge))
+                .collect();
+            edges_menu(ui, outline, &edges)
         }
-        Hit::Angle(_) => {
+        Hit::Angle(index) => {
+            let corner = outline.corners.get_mut(index)?;
             if edit_button(ui, "Lock angle…") {
-                return Some(Pin::Angle(index));
+                return Some(Target::Pin(Pin::Angle(index)));
             }
             if ui.button("Unlock angle").clicked() {
                 corner.angle = None;
             }
+            None
         }
+    }
+}
+
+/// The context menu of some edges, the last one being the one it was opened
+/// on.
+fn edges_menu(ui: &mut egui::Ui, outline: &mut Outline, edges: &[usize]) -> Option<Target> {
+    let &[.., last] = edges else {
+        return None;
+    };
+    let several = edges.len() > 1;
+    let all = |outline: &Outline, holds: &dyn Fn(&Edge) -> bool| {
+        edges.iter().all(|&edge| holds(&outline.corners[edge].edge))
+    };
+    if several {
+        ui.weak(format!("{} edges", edges.len()));
+    } else if edit_button(ui, "Lock length…") {
+        return Some(Target::Pin(Pin::Length(last)));
+    }
+    let unlock = match several {
+        true => "Unlock lengths",
+        false => "Unlock length",
+    };
+    if !all(outline, &|edge| edge.length.is_none()) && ui.button(unlock).clicked() {
+        for &edge in edges {
+            outline.corners[edge].edge.length = None;
+        }
+    }
+    ui.separator();
+    for (orientation, name) in [
+        (None, "Free"),
+        (Some(Orientation::Horizontal), "Horizontal"),
+        (Some(Orientation::Vertical), "Vertical"),
+    ] {
+        let is_set = all(outline, &|edge| edge.orientation == orientation);
+        if ui.radio(is_set, name).clicked() {
+            for &edge in edges {
+                outline.corners[edge].edge.orientation = orientation;
+            }
+        }
+    }
+    ui.separator();
+    ui.weak("Flooring");
+    if (ui.radio(all(outline, &|edge| edge.inset.is_none()), "Default gap")).clicked() {
+        for &edge in edges {
+            outline.corners[edge].edge.inset = None;
+        }
+    }
+    let insets = |under: bool| Target::Inset {
+        edges: edges.to_vec(),
+        under,
+    };
+    let is_gap = all(outline, &|edge| {
+        edge.inset.is_some_and(|inset| inset >= 0.0)
+    });
+    if ui.radio(is_gap, "Gap…").clicked() {
+        return Some(insets(false));
+    }
+    let is_under = all(outline, &|edge| edge.inset.is_some_and(|inset| inset < 0.0));
+    if ui.radio(is_under, "Goes under…").clicked() {
+        return Some(insets(true));
     }
     None
 }
@@ -1266,7 +1486,10 @@ mod tests {
     /// The pin being edited and the text of its field.
     fn editor(tested: &Tested) -> Option<(Pin, &str)> {
         let editor = tested.state().canvas.editor.as_ref()?;
-        Some((editor.pin, editor.text.as_str()))
+        match editor.target {
+            Target::Pin(pin) => Some((pin, editor.text.as_str())),
+            Target::Inset { .. } => None,
+        }
     }
 
     fn outline(tested: &Tested) -> &Outline {
@@ -1506,6 +1729,146 @@ mod tests {
                 "{corner:?}"
             );
         }
+    }
+
+    fn selection(tested: &Tested) -> Vec<usize> {
+        tested.state().canvas.selection.clone()
+    }
+
+    fn insets(tested: &Tested) -> Vec<Option<f64>> {
+        (outline(tested).corners.iter())
+            .map(|corner| corner.edge.inset)
+            .collect()
+    }
+
+    const COMMAND: egui::Modifiers = egui::Modifiers::COMMAND;
+    const RUN: egui::Modifiers = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+
+    #[test]
+    fn clicking_selects_an_edge_and_command_adds_or_removes_one() {
+        let mut tested = canvas();
+        let edges: Vec<egui::Pos2> = (0..6).map(|index| on_edge(&tested, index)).collect();
+        click(&mut tested, edges[2], egui::PointerButton::Primary);
+        assert_eq!(selection(&tested), [2]);
+        click(&mut tested, edges[4], egui::PointerButton::Primary);
+        assert_eq!(selection(&tested), [4]);
+        click_with(&mut tested, edges[1], COMMAND);
+        click_with(&mut tested, edges[2], COMMAND);
+        assert_eq!(selection(&tested), [4, 1, 2]);
+        click_with(&mut tested, edges[1], COMMAND);
+        assert_eq!(selection(&tested), [4, 2]);
+
+        let nowhere = empty_space(&tested);
+        click_with(&mut tested, nowhere, COMMAND);
+        assert_eq!(selection(&tested), [4, 2]);
+        click(&mut tested, nowhere, egui::PointerButton::Primary);
+        assert_eq!(selection(&tested), [0_usize; 0]);
+    }
+
+    #[test]
+    fn command_and_shift_select_a_run_of_edges_the_shorter_way() {
+        let mut tested = canvas();
+        let edges: Vec<egui::Pos2> = (0..6).map(|index| on_edge(&tested, index)).collect();
+        click(&mut tested, edges[1], egui::PointerButton::Primary);
+        click_with(&mut tested, edges[4], RUN);
+        assert_eq!(selection(&tested), [1, 2, 3, 4]);
+
+        // Around the first corner, shorter than through the whole room.
+        click(&mut tested, edges[5], egui::PointerButton::Primary);
+        click_with(&mut tested, edges[1], RUN);
+        assert_eq!(selection(&tested), [5, 0, 1]);
+    }
+
+    #[test]
+    fn escape_and_a_change_of_corners_drop_the_selection() {
+        let mut tested = canvas();
+        let at = on_edge(&tested, 2);
+        click(&mut tested, at, egui::PointerButton::Primary);
+        press_key(&mut tested, egui::Key::Escape);
+        assert_eq!(selection(&tested), [0_usize; 0]);
+
+        click(&mut tested, at, egui::PointerButton::Primary);
+        tested.state_mut().outline.remove_corner(5);
+        tested.run();
+        assert_eq!(selection(&tested), [0_usize; 0]);
+    }
+
+    #[test]
+    fn the_menu_of_a_selected_edge_acts_on_the_selection() {
+        let mut tested = canvas();
+        let edges: Vec<egui::Pos2> = (0..6).map(|index| on_edge(&tested, index)).collect();
+        click(&mut tested, edges[2], egui::PointerButton::Primary);
+        click_with(&mut tested, edges[4], COMMAND);
+        right_click(&mut tested, edges[2]);
+        assert!(tested.query_by_label("2 edges").is_some());
+        assert!(tested.query_by_label_contains("Lock length").is_none());
+        choose(&mut tested, "Horizontal");
+        let orientations: Vec<_> = (outline(&tested).corners.iter())
+            .map(|corner| corner.edge.orientation)
+            .collect();
+        let horizontal = Some(Orientation::Horizontal);
+        let vertical = Some(Orientation::Vertical);
+        assert_eq!(
+            orientations,
+            [horizontal, vertical, horizontal, None, horizontal, None]
+        );
+    }
+
+    #[test]
+    fn the_menu_of_an_edge_out_of_the_selection_is_its_own() {
+        let mut tested = canvas();
+        let edges: Vec<egui::Pos2> = (0..6).map(|index| on_edge(&tested, index)).collect();
+        click(&mut tested, edges[2], egui::PointerButton::Primary);
+        click_with(&mut tested, edges[4], COMMAND);
+        right_click(&mut tested, edges[3]);
+        assert_eq!(selection(&tested), [3]);
+        assert!(tested.query_by_label_contains("Lock length").is_some());
+    }
+
+    #[test]
+    fn the_menu_sets_how_far_the_flooring_goes_under_the_selection() {
+        let mut tested = canvas();
+        let edges: Vec<egui::Pos2> = (0..6).map(|index| on_edge(&tested, index)).collect();
+        click(&mut tested, edges[2], egui::PointerButton::Primary);
+        click_with(&mut tested, edges[3], COMMAND);
+        right_click(&mut tested, edges[3]);
+        choose(&mut tested, "Goes under");
+        type_text(&mut tested, "50");
+        press_key(&mut tested, egui::Key::Enter);
+        let under = Some(-50.0);
+        assert_eq!(insets(&tested), [None, None, under, under, None, None]);
+
+        // It starts from the value they share, and gives it up for a gap.
+        right_click(&mut tested, edges[3]);
+        choose(&mut tested, "Gap");
+        type_text(&mut tested, "8");
+        press_key(&mut tested, egui::Key::Enter);
+        let gap = Some(8.0);
+        assert_eq!(insets(&tested), [None, None, gap, gap, None, None]);
+
+        right_click(&mut tested, edges[2]);
+        choose(&mut tested, "Default gap");
+        assert_eq!(insets(&tested), [None; 6]);
+    }
+
+    #[test]
+    fn the_editor_of_an_inset_starts_from_the_one_set() {
+        let mut tested = canvas();
+        tested.state_mut().outline.corners[2].edge.inset = Some(-50.0);
+        tested.run();
+        let at = on_edge(&tested, 2);
+        right_click(&mut tested, at);
+        choose(&mut tested, "Goes under");
+        let text = |tested: &Tested| tested.state().canvas.editor.as_ref().unwrap().text.clone();
+        assert_eq!(text(&tested), "50");
+        press_key(&mut tested, egui::Key::Escape);
+
+        // Not from the other kind of inset.
+        right_click(&mut tested, at);
+        choose(&mut tested, "Gap");
+        assert_eq!(text(&tested), "");
+        choose(&mut tested, "Default");
+        assert_eq!(insets(&tested), [None; 6]);
     }
 
     #[test]
