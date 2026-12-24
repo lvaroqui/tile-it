@@ -1,0 +1,575 @@
+//! The tiles covering the floor: how they are laid, and where that puts them.
+
+use std::ops::RangeInclusive;
+
+use i_overlay::core::fill_rule::FillRule;
+use i_overlay::core::overlay_rule::OverlayRule;
+use i_overlay::float::single::SingleFloatOverlay;
+use serde::{Deserialize, Serialize};
+
+use crate::geometry::{Point, Vector, signed_area};
+use crate::{FloorPlan, Region, Rotation};
+
+/// How the floor is tiled.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tiling {
+    pub tile: Tile,
+    /// Width of the joint between two tiles, in millimeters. There is none
+    /// along the edges of the floor.
+    pub joint: f64,
+    /// Direction of the rows, in degrees from the horizontal, growing
+    /// clockwise on screen.
+    pub angle: f64,
+    pub pattern: PatternSettings,
+}
+
+/// The shape of a tile, in millimeters.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Tile {
+    /// Side along the rows, whether or not it is the longest.
+    pub length: f64,
+    /// Side across the rows.
+    pub width: f64,
+}
+
+/// The pattern in use, and the settings of every pattern: those of the others
+/// are kept for when they are selected again.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PatternSettings {
+    #[serde(rename = "type")]
+    pub selected: Pattern,
+    pub offset: Offset,
+}
+
+/// How the tiles are arranged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Pattern {
+    /// All rows are aligned.
+    #[default]
+    Grid,
+    /// Each row is shifted from the previous one, always the same way.
+    Offset,
+}
+
+/// Settings of [`Pattern::Offset`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Offset {
+    /// From a row to the next, in percents of a tile and its joint.
+    pub shift: f64,
+}
+
+impl Default for Offset {
+    fn default() -> Self {
+        Self { shift: 50.0 }
+    }
+}
+
+impl PatternSettings {
+    /// Where to put the tiles for them to cover the floor, as the corner of
+    /// each with the lowest coordinates. Some may be out of the floor.
+    ///
+    /// Everything is in the frame of the rows: `x` along them, `y` across them,
+    /// and the origin where the tiling starts.
+    fn place(self, floor: &RowFloor, tile: Tile, joint: f64) -> Vec<Point> {
+        match self.selected {
+            Pattern::Grid => shifted_rows(floor, tile, joint, 0.0),
+            Pattern::Offset => shifted_rows(floor, tile, joint, self.offset.shift / 100.0),
+        }
+    }
+}
+
+/// Rows each starting `shift` further than the previous one, as a ratio of a
+/// tile and its joint.
+fn shifted_rows(floor: &RowFloor, tile: Tile, joint: f64, shift: f64) -> Vec<Point> {
+    let (column_step, row_step) = (tile.length + joint, tile.width + joint);
+    let steps =
+        |min: f64, max: f64, step: f64| (min / step).floor() as i64..(max / step).ceil() as i64;
+    steps(floor.min.y, floor.max.y, row_step)
+        .flat_map(|row| {
+            let start = (row as f64 * shift).rem_euclid(1.0) * column_step;
+            steps(floor.min.x - start, floor.max.x - start, column_step).map(move |column| {
+                Point::new(start + column as f64 * column_step, row as f64 * row_step)
+            })
+        })
+        .collect()
+}
+
+impl Default for Tiling {
+    fn default() -> Self {
+        Self {
+            tile: Tile {
+                length: 1200.0,
+                width: 200.0,
+            },
+            joint: 0.0,
+            angle: 0.0,
+            pattern: PatternSettings::default(),
+        }
+    }
+}
+
+impl Tiling {
+    /// Bounds of both sides of a tile: smaller ones would be too many.
+    pub const SIDE_RANGE: RangeInclusive<f64> = 50.0..=3000.0;
+    pub const JOINT_RANGE: RangeInclusive<f64> = 0.0..=20.0;
+    /// The other half turn gives the same rows.
+    pub const ANGLE_RANGE: RangeInclusive<f64> = 0.0..=180.0;
+
+    /// Turn the rows along with the room.
+    pub(crate) fn rotate(&mut self, rotation: Rotation) {
+        if rotation != Rotation::Half {
+            self.angle = (self.angle + 90.0).rem_euclid(180.0);
+        }
+    }
+}
+
+/// Where the tiles are on the floor.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Layout {
+    /// Where the corner of the first tile is. `None` without any floor.
+    pub start: Option<Point>,
+    pub tiles: Vec<LaidTile>,
+}
+
+impl Layout {
+    pub fn whole_count(&self) -> usize {
+        self.tiles.iter().filter(|tile| !tile.is_cut).count()
+    }
+
+    pub fn cut_count(&self) -> usize {
+        self.tiles.len() - self.whole_count()
+    }
+}
+
+/// A tile on the floor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaidTile {
+    /// What is left of the tile inside the floor, in several pieces when
+    /// something stands across it.
+    pub pieces: Vec<Region>,
+    pub is_cut: bool,
+}
+
+/// The tiles and the floor overlapping by less than this many millimeters only
+/// do so from rounding.
+const NEGLIGIBLE_OVERLAP: f64 = 1e-3;
+/// Pieces and cuts under this many square millimeters are nothing.
+const NEGLIGIBLE_AREA: f64 = 1.0;
+/// Under this sine, a direction is across another.
+const ACROSS_SINE: f64 = 1e-6;
+
+/// The frame of the rows. Its axes go from the start of the tiling toward the
+/// inside of the room, so it may be mirrored.
+struct Frame {
+    origin: Point,
+    along: Vector,
+    across: Vector,
+}
+
+impl Frame {
+    fn new(origin: Point, inward: Vector, angle: f64) -> Self {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let along = Vector::new(cos, sin);
+        // An axis across the inward direction goes toward the inside no more
+        // than its opposite: which one is taken follows the room as it turns.
+        let toward_inside = |axis: Vector| {
+            let side = match axis.dot(inward) {
+                dot if dot.abs() > ACROSS_SINE => dot,
+                _ => axis.dot(inward.perpendicular()),
+            };
+            if side < 0.0 { -axis } else { axis }
+        };
+        Self {
+            origin,
+            along: toward_inside(along),
+            across: toward_inside(along.perpendicular()),
+        }
+    }
+
+    fn to_rows(&self, point: Point) -> Point {
+        let from_origin = point - self.origin;
+        Point::new(from_origin.dot(self.along), from_origin.dot(self.across))
+    }
+
+    fn to_floor(&self, point: Point) -> Point {
+        self.origin + self.along * point.x + self.across * point.y
+    }
+
+    /// A loop of points on the floor, turning the same way as in the rows.
+    fn contour_to_floor(&self, points: impl IntoIterator<Item = Point>) -> Vec<Point> {
+        let mut contour: Vec<Point> = points.into_iter().map(|p| self.to_floor(p)).collect();
+        if self.along.cross(self.across) < 0.0 {
+            contour.reverse();
+        }
+        contour
+    }
+}
+
+/// The floor in the frame of the rows.
+struct RowFloor {
+    /// The contours of each region, its boundary first.
+    regions: Vec<Vec<Vec<[f64; 2]>>>,
+    /// Corners of the bounding box.
+    min: Point,
+    max: Point,
+}
+
+impl RowFloor {
+    fn new(floor: &[Region], frame: &Frame) -> Self {
+        let (mut min, mut max) = (
+            Point::new(f64::INFINITY, f64::INFINITY),
+            Point::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+        );
+        let mut to_rows = |&point: &Point| {
+            let point = frame.to_rows(point);
+            min = Point::new(min.x.min(point.x), min.y.min(point.y));
+            max = Point::new(max.x.max(point.x), max.y.max(point.y));
+            [point.x, point.y]
+        };
+        let regions = (floor.iter())
+            .map(|region| {
+                (std::iter::once(&region.boundary).chain(&region.holes))
+                    .map(|contour| contour.iter().map(&mut to_rows).collect())
+                    .collect()
+            })
+            .collect();
+        Self { regions, min, max }
+    }
+
+    fn edges(&self) -> impl Iterator<Item = ([f64; 2], [f64; 2])> {
+        (self.regions.iter().flatten()).flat_map(|contour| {
+            let ends = contour.iter().cycle().skip(1);
+            contour.iter().copied().zip(ends.copied())
+        })
+    }
+
+    fn contains(&self, point: Point) -> bool {
+        // A ray from the point to the right leaves the floor one time more
+        // than it enters it.
+        let crossed = self.edges().filter(|&([ax, ay], [bx, by])| {
+            (ay > point.y) != (by > point.y)
+                && point.x < ax + (point.y - ay) / (by - ay) * (bx - ax)
+        });
+        crossed.count() % 2 == 1
+    }
+
+    /// Cut a tile to the floor. `None` when it is out of it.
+    fn cut(&self, at: Point, tile: Tile, frame: &Frame) -> Option<LaidTile> {
+        let end = Point::new(at.x + tile.length, at.y + tile.width);
+        let corners = [[at.x, at.y], [end.x, at.y], [end.x, end.y], [at.x, end.y]];
+        let point = |[x, y]: [f64; 2]| Point::new(x, y);
+        let whole = || LaidTile {
+            pieces: vec![Region {
+                boundary: frame.contour_to_floor(corners.map(point)),
+                holes: Vec::new(),
+            }],
+            is_cut: false,
+        };
+
+        let margin = NEGLIGIBLE_OVERLAP;
+        let inner_min = [at.x + margin, at.y + margin];
+        let inner_max = [end.x - margin, end.y - margin];
+        if !(self.edges()).any(|(start, end)| crosses(start, end, inner_min, inner_max)) {
+            // All of the tile is on the same side of the edges of the floor.
+            let center = Point::new((at.x + end.x) / 2.0, (at.y + end.y) / 2.0);
+            return self.contains(center).then(whole);
+        }
+
+        let inside =
+            (corners.to_vec()).overlay(&self.regions, OverlayRule::Intersect, FillRule::NonZero);
+        let pieces: Vec<Region> = (inside.into_iter())
+            .filter_map(|shape| {
+                let mut contours = (shape.into_iter())
+                    .map(|contour| frame.contour_to_floor(contour.into_iter().map(point)));
+                let boundary = contours.next()?;
+                let holes = contours.collect();
+                Some(Region { boundary, holes })
+            })
+            .filter(|piece| piece.area() > NEGLIGIBLE_AREA)
+            .collect();
+        let left: f64 = pieces.iter().map(Region::area).sum();
+        if pieces.is_empty() {
+            None
+        } else if signed_area(&corners.map(point)).abs() - left <= NEGLIGIBLE_AREA {
+            Some(whole())
+        } else {
+            Some(LaidTile {
+                pieces,
+                is_cut: true,
+            })
+        }
+    }
+}
+
+/// Whether a segment goes through the inside of the box from `min` to `max`.
+fn crosses(start: [f64; 2], end: [f64; 2], min: [f64; 2], max: [f64; 2]) -> bool {
+    // The part of the segment inside the box, as ratios of its length.
+    let (mut enter, mut exit) = (0.0_f64, 1.0_f64);
+    for axis in 0..2 {
+        let (from, length) = (start[axis], end[axis] - start[axis]);
+        if length == 0.0 {
+            if from <= min[axis] || from >= max[axis] {
+                return false;
+            }
+            continue;
+        }
+        let (a, b) = ((min[axis] - from) / length, (max[axis] - from) / length);
+        enter = enter.max(a.min(b));
+        exit = exit.min(a.max(b));
+    }
+    enter < exit
+}
+
+impl FloorPlan {
+    /// Lay the tiles on the [floor](FloorPlan::floor).
+    ///
+    /// A corner of the first tile is where the floor has its corner at the
+    /// [anchor](crate::Outline::anchor) of the outline, and the tile goes from
+    /// there toward the inside of the room.
+    pub fn layout(&self) -> Layout {
+        let floor = self.floor();
+        if floor.is_empty() {
+            return Layout::default();
+        }
+        let corner = (self.outline).floor_corner(self.outline.anchor(), self.default_inset);
+        let Some((start, inward)) = corner else {
+            return Layout::default();
+        };
+        let clamped =
+            |value: f64, range: RangeInclusive<f64>| value.clamp(*range.start(), *range.end());
+        // A file can hold any value, and tiny tiles would never end.
+        let tile = Tile {
+            length: clamped(self.tiling.tile.length, Tiling::SIDE_RANGE),
+            width: clamped(self.tiling.tile.width, Tiling::SIDE_RANGE),
+        };
+        let joint = clamped(self.tiling.joint, Tiling::JOINT_RANGE);
+
+        let frame = Frame::new(start, inward, self.tiling.angle);
+        let floor = RowFloor::new(&floor, &frame);
+        let tiles = (self.tiling.pattern.place(&floor, tile, joint).into_iter())
+            .filter_map(|at| floor.cut(at, tile, &frame))
+            .collect();
+        Layout {
+            start: Some(start),
+            tiles,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Corner, Outline};
+
+    fn plan(points: &[(f64, f64)], length: f64, width: f64) -> FloorPlan {
+        let corners = points.iter().map(|&(x, y)| Corner::at(x, y)).collect();
+        FloorPlan {
+            outline: Outline { corners },
+            default_inset: 0.0,
+            tiling: Tiling {
+                tile: Tile { length, width },
+                ..Tiling::default()
+            },
+        }
+    }
+
+    fn offset(shift: f64) -> PatternSettings {
+        PatternSettings {
+            selected: Pattern::Offset,
+            offset: Offset { shift },
+        }
+    }
+
+    const SQUARE: [(f64, f64); 4] = [(0.0, 0.0), (1000.0, 0.0), (1000.0, 1000.0), (0.0, 1000.0)];
+
+    fn counts(plan: &FloorPlan) -> (usize, usize) {
+        let layout = plan.layout();
+        (layout.whole_count(), layout.cut_count())
+    }
+
+    fn covered(layout: &Layout) -> f64 {
+        let pieces = layout.tiles.iter().flat_map(|tile| &tile.pieces);
+        pieces.map(Region::area).sum()
+    }
+
+    /// Bounding boxes of the tiles, to the millimeter, as left, top, right and
+    /// bottom.
+    fn boxes(layout: &Layout) -> Vec<[i64; 4]> {
+        let mut boxes: Vec<_> = (layout.tiles.iter())
+            .map(|tile| {
+                let points = || tile.pieces.iter().flat_map(|piece| &piece.boundary);
+                let min = |values: &mut dyn Iterator<Item = f64>| {
+                    values.fold(f64::INFINITY, f64::min).round() as i64
+                };
+                [
+                    min(&mut points().map(|p| p.x)),
+                    min(&mut points().map(|p| p.y)),
+                    -min(&mut points().map(|p| -p.x)),
+                    -min(&mut points().map(|p| -p.y)),
+                ]
+            })
+            .collect();
+        boxes.sort();
+        boxes
+    }
+
+    #[test]
+    fn a_grid_filling_the_floor_exactly_has_no_cut() {
+        assert_eq!(counts(&plan(&SQUARE, 500.0, 250.0)), (8, 0));
+        assert_eq!(counts(&plan(&SQUARE, 400.0, 250.0)), (8, 4));
+    }
+
+    #[test]
+    fn the_first_tile_is_whole_from_any_corner() {
+        let first = [
+            [10, 10, 410, 310],
+            [590, 10, 990, 310],
+            [590, 690, 990, 990],
+            [10, 690, 410, 990],
+        ];
+        for (anchor, first) in first.into_iter().enumerate() {
+            let mut plan = plan(&SQUARE, 400.0, 300.0);
+            plan.default_inset = 10.0;
+            plan.tiling.joint = 5.0;
+            plan.outline.set_anchor(anchor);
+            for angle in [0.0, 180.0] {
+                plan.tiling.angle = angle;
+                assert!(boxes(&plan.layout()).contains(&first), "{anchor} {angle}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_row_is_shifted_further() {
+        let mut plan = plan(&SQUARE, 300.0, 250.0);
+        plan.tiling.pattern = offset(100.0 / 3.0);
+        let boxes = boxes(&plan.layout());
+        for (row, start) in [0, 100, 200, 0].into_iter().enumerate() {
+            let top = 250 * row as i64;
+            assert!(boxes.contains(&[start, top, start + 300, top + 250]));
+        }
+    }
+
+    #[test]
+    fn the_shift_counts_the_joint() {
+        let mut plan = plan(&SQUARE, 390.0, 240.0);
+        plan.tiling.joint = 10.0;
+        plan.tiling.pattern = offset(50.0);
+        let boxes = boxes(&plan.layout());
+        assert!(boxes.contains(&[0, 0, 390, 240]));
+        assert!(boxes.contains(&[200, 250, 590, 490]));
+        assert!(boxes.contains(&[0, 250, 190, 490]));
+    }
+
+    #[test]
+    fn rows_follow_the_length_even_when_it_is_the_short_side() {
+        let boxes = boxes(&plan(&SQUARE, 200.0, 500.0).layout());
+        assert_eq!(boxes.len(), 10);
+        assert!(boxes.contains(&[0, 0, 200, 500]));
+    }
+
+    #[test]
+    fn a_tile_split_by_an_obstacle_is_a_single_cut_tile() {
+        // A wall 100 wide comes down from the top, over the first row.
+        let room = [
+            (0.0, 0.0),
+            (450.0, 0.0),
+            (450.0, 500.0),
+            (550.0, 500.0),
+            (550.0, 0.0),
+            (1000.0, 0.0),
+            (1000.0, 1000.0),
+            (0.0, 1000.0),
+        ];
+        let plan = plan(&room, 1000.0, 500.0);
+        assert_eq!(counts(&plan), (1, 1));
+        let layout = plan.layout();
+        let cut = layout.tiles.iter().find(|tile| tile.is_cut).unwrap();
+        assert_eq!(cut.pieces.len(), 2);
+    }
+
+    #[test]
+    fn tiles_cover_the_whole_floor_at_any_angle() {
+        let mut plan = FloorPlan::from_json(include_str!("../examples/kitchen.json")).unwrap();
+        plan.tiling = Tiling::default();
+        let floor: f64 = plan.floor().iter().map(Region::area).sum();
+        for pattern in [PatternSettings::default(), offset(30.0)] {
+            plan.tiling.pattern = pattern;
+            for angle in [0.0, 26.7, 45.0, 90.0, 135.0, 180.0] {
+                plan.tiling.angle = angle;
+                let layout = plan.layout();
+                assert!(
+                    (covered(&layout) - floor).abs() < 100.0,
+                    "{pattern:?} {angle}"
+                );
+                assert!(layout.whole_count() > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_layout_turns_with_the_plan() {
+        // At 45 degrees, neither side of the corner is more inside.
+        for angle in [20.0, 45.0] {
+            let mut plan = plan(&SQUARE, 370.0, 130.0);
+            plan.tiling.angle = angle;
+            plan.tiling.pattern = offset(30.0);
+            for _ in 0..4 {
+                let before = plan.layout();
+                plan.rotate(Rotation::Clockwise);
+                let turned =
+                    |[left, top, right, bottom]: [i64; 4]| [1000 - bottom, left, 1000 - top, right];
+                let mut expected: Vec<_> = boxes(&before).into_iter().map(turned).collect();
+                expected.sort();
+                let actual = boxes(&plan.layout());
+                assert_eq!(actual.len(), expected.len());
+                for (actual, expected) in actual.iter().zip(&expected) {
+                    // Halves of a millimeter may round either way.
+                    let close = actual.iter().zip(expected).all(|(a, b)| (a - b).abs() <= 1);
+                    assert!(close, "{angle}: {actual:?} is not {expected:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_anchor_between_walls_almost_in_line_starts_in_front_of_it() {
+        let room = [
+            (500.0, 1.0),
+            (1000.0, 0.0),
+            (1000.0, 1000.0),
+            (0.0, 1000.0),
+            (0.0, 0.0),
+        ];
+        let mut plan = plan(&room, 200.0, 100.0);
+        plan.default_inset = 10.0;
+        plan.outline.corners[0].edge.inset = Some(50.0);
+        let start = plan.layout().start.unwrap();
+        assert!(start.distance(Point::new(500.0, 51.0)) < 1.0, "{start:?}");
+    }
+
+    #[test]
+    fn no_floor_has_no_tiles() {
+        let mut plan = plan(&SQUARE, 200.0, 100.0);
+        plan.default_inset = 600.0;
+        assert_eq!(plan.layout(), Layout::default());
+        plan.outline.corners.clear();
+        assert_eq!(plan.layout(), Layout::default());
+    }
+
+    #[test]
+    fn the_settings_are_saved() {
+        let mut plan = plan(&SQUARE, 300.0, 100.0);
+        plan.tiling.joint = 3.0;
+        plan.tiling.angle = 30.0;
+        // The settings of a pattern that is not selected are saved too.
+        plan.tiling.pattern = offset(20.0);
+        plan.tiling.pattern.selected = Pattern::Grid;
+        assert_eq!(
+            FloorPlan::from_json(&plan.to_json().unwrap()).unwrap(),
+            plan
+        );
+    }
+}

@@ -9,12 +9,14 @@ mod geometry;
 pub mod legacy;
 mod outline;
 mod solver;
+mod tiling;
 mod versioned;
 
 pub use floor::Region;
 pub use geometry::{Point, Vector};
 pub use outline::{Corner, Edge, Orientation, Outline, Rotation};
 pub use solver::{Conflict, Pin};
+pub use tiling::{LaidTile, Layout, Offset, Pattern, PatternSettings, Tile, Tiling};
 pub use versioned::VersionedFloorPlan;
 
 #[derive(Debug, thiserror::Error)]
@@ -27,7 +29,7 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// The shape of a room to tile.
+/// The shape of a room to tile, and how it is tiled.
 ///
 /// This is always the latest schema. It is never serialized bare, but wrapped
 /// in a [`VersionedFloorPlan`]. Once the app is released, a change that breaks
@@ -40,6 +42,8 @@ pub struct FloorPlan {
     /// do not set their own [inset](Edge::inset), in millimeters.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub default_inset: f64,
+    #[serde(default)]
+    pub tiling: Tiling,
 }
 
 fn is_zero(value: &f64) -> bool {
@@ -68,12 +72,19 @@ impl FloorPlan {
         Self {
             outline: Outline { corners },
             default_inset: 0.0,
+            tiling: Tiling::default(),
         }
     }
 
     /// The surface the flooring covers, see [`Outline::floor`].
     pub fn floor(&self) -> Vec<Region> {
         self.outline.floor(self.default_inset)
+    }
+
+    /// Turn the outline, see [`Outline::rotate`], and the tiling with it.
+    pub fn rotate(&mut self, rotation: Rotation) {
+        self.outline.rotate(rotation);
+        self.tiling.rotate(rotation);
     }
 
     pub fn to_json(&self) -> Result<String> {
@@ -154,6 +165,7 @@ mod tests {
         let expected = FloorPlan {
             outline: Outline { corners },
             default_inset: 0.0,
+            tiling: Tiling::default(),
         };
         assert_eq!(FloorPlan::from_json(json).unwrap(), expected);
     }

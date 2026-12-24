@@ -1,9 +1,11 @@
 //! A floor plan being edited, with the history of its edits.
 
+use std::ops::RangeInclusive;
+
 use eframe::egui;
 use history_tree::History;
 use serde::{Deserialize, Serialize};
-use tile_it::{FloorPlan, Rotation};
+use tile_it::{FloorPlan, Layout, Pattern, Rotation, Tiling};
 
 use crate::canvas::Canvas;
 
@@ -31,9 +33,37 @@ pub enum Section {
 /// millimeters.
 const MAX_DEFAULT_INSET: f64 = 100.0;
 
+/// Width of the names of the settings of the tiling, for the fields of all
+/// their groups to line up.
+const TILING_NAMES_WIDTH: f32 = 72.0;
+
 /// A surface given in square millimeters, as square meters.
 fn square_meters(surface: f64) -> String {
     format!("{:.2} m²", surface / 1e6)
+}
+
+/// A field for a length in millimeters.
+fn millimeters(value: &mut f64, range: RangeInclusive<f64>, speed: f64) -> egui::DragValue<'_> {
+    // A value being typed is not one yet.
+    egui::DragValue::new(value)
+        .range(range)
+        .speed(speed)
+        .max_decimals(1)
+        .suffix(" mm")
+        .update_while_editing(false)
+}
+
+/// The tiles of the plan, kept as long as it does not change: there can be
+/// thousands to cut.
+#[derive(Default)]
+struct LayoutCache(Option<(FloorPlan, Layout)>);
+
+impl LayoutCache {
+    fn of(&mut self, plan: &FloorPlan) -> &Layout {
+        self.0.take_if(|(laid, _)| laid != plan);
+        let (_, layout) = (self.0).get_or_insert_with(|| (plan.clone(), plan.layout()));
+        layout
+    }
 }
 
 #[derive(Default)]
@@ -43,6 +73,7 @@ pub struct Workspace {
     plan: FloorPlan,
     history: History<FloorPlan>,
     canvas: Canvas,
+    layout: LayoutCache,
 }
 
 impl Workspace {
@@ -59,6 +90,7 @@ impl Workspace {
             plan,
             history,
             canvas: Canvas::default(),
+            layout: LayoutCache::default(),
         }
     }
 
@@ -94,7 +126,7 @@ impl Workspace {
     /// Turn the whole plan, as one step of the history.
     pub fn rotate(&mut self, rotation: Rotation) {
         self.canvas.cancel();
-        self.plan.outline.rotate(rotation);
+        self.plan.rotate(rotation);
         self.history.record(self.plan.clone());
         // A room turned by a quarter may not fit the view it fitted.
         self.canvas.zoom_to_fit();
@@ -178,20 +210,105 @@ impl Workspace {
                 ui.horizontal(|ui| {
                     ui.label("Default gap")
                         .on_hover_text("Left between the flooring and the edges without their own");
-                    // A value being typed is not one yet.
-                    let gap = egui::DragValue::new(&mut self.plan.default_inset)
-                        .range(0.0..=MAX_DEFAULT_INSET)
-                        .speed(0.1)
-                        .max_decimals(1)
-                        .suffix(" mm")
-                        .update_while_editing(false);
-                    ui.add(gap);
+                    ui.add(millimeters(
+                        &mut self.plan.default_inset,
+                        0.0..=MAX_DEFAULT_INSET,
+                        0.1,
+                    ));
                 });
             }
-            Section::Tiling => {
-                ui.weak("Nothing to set yet.");
-            }
+            Section::Tiling => self.tiling_ui(ui),
         }
+    }
+
+    /// The settings of the tiling, and how many tiles it takes.
+    fn tiling_ui(&mut self, ui: &mut egui::Ui) {
+        let group = |name: &str| {
+            egui::Grid::new(name)
+                .num_columns(2)
+                .min_col_width(TILING_NAMES_WIDTH)
+        };
+        let tiling = &mut self.plan.tiling;
+        group("tiling").show(ui, |ui| {
+            let mut row = |name: &str, help: &str, field: egui::DragValue<'_>| {
+                let name = ui.label(name).on_hover_text(help);
+                ui.add(field).labelled_by(name.id);
+                ui.end_row();
+            };
+            row(
+                "Tile length",
+                "Side of the tiles along the rows",
+                millimeters(&mut tiling.tile.length, Tiling::SIDE_RANGE, 1.0),
+            );
+            row(
+                "Tile width",
+                "Side of the tiles across the rows",
+                millimeters(&mut tiling.tile.width, Tiling::SIDE_RANGE, 1.0),
+            );
+            row(
+                "Joint",
+                "Left between the tiles, but not along the edges",
+                millimeters(&mut tiling.joint, Tiling::JOINT_RANGE, 0.1),
+            );
+            row(
+                "Angle",
+                "Direction of the rows, clockwise from the horizontal",
+                egui::DragValue::new(&mut tiling.angle)
+                    .range(Tiling::ANGLE_RANGE)
+                    .speed(0.5)
+                    .max_decimals(1)
+                    .suffix("°")
+                    .update_while_editing(false),
+            );
+        });
+        ui.separator();
+
+        let pattern = &mut tiling.pattern;
+        group("pattern").show(ui, |ui| {
+            let label = ui.label("Pattern");
+            let name = |pattern: Pattern| match pattern {
+                Pattern::Grid => "Grid",
+                Pattern::Offset => "Offset",
+            };
+            egui::ComboBox::from_id_salt("pattern")
+                .selected_text(name(pattern.selected))
+                .show_ui(ui, |ui| {
+                    for choice in [Pattern::Grid, Pattern::Offset] {
+                        ui.selectable_value(&mut pattern.selected, choice, name(choice));
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+            ui.end_row();
+            match pattern.selected {
+                Pattern::Grid => {}
+                Pattern::Offset => {
+                    let name = (ui.label("Row shift"))
+                        .on_hover_text("From a row to the next, relative to a tile and its joint");
+                    let field = egui::DragValue::new(&mut pattern.offset.shift)
+                        .range(0.0..=100.0)
+                        .speed(0.5)
+                        .max_decimals(1)
+                        .suffix(" %")
+                        .update_while_editing(false);
+                    ui.add(field).labelled_by(name.id);
+                    ui.end_row();
+                }
+            }
+        });
+        ui.separator();
+
+        let layout = self.layout.of(&self.plan);
+        group("tiles").show(ui, |ui| {
+            for (name, count) in [
+                ("Whole tiles", layout.whole_count()),
+                ("Cut tiles", layout.cut_count()),
+            ] {
+                ui.label(name);
+                ui.label(count.to_string());
+                ui.end_row();
+            }
+        });
     }
 
     /// Show the canvas, and undo or redo on their shortcuts.
@@ -211,10 +328,15 @@ impl Workspace {
             }
         }
 
-        let default_inset = self.plan.default_inset;
         match self.tab {
-            Section::RoomShape => self.canvas.ui(ui, &mut self.plan.outline, default_inset),
-            Section::Tiling => self.canvas.show(ui, &self.plan.outline, default_inset),
+            Section::RoomShape => {
+                let default_inset = self.plan.default_inset;
+                self.canvas.ui(ui, &mut self.plan.outline, default_inset);
+            }
+            Section::Tiling => {
+                let layout = self.layout.of(&self.plan);
+                self.canvas.show(ui, &self.plan, layout);
+            }
         }
 
         // A drag changes the plan on each frame but is undone as a whole: the
@@ -368,7 +490,7 @@ mod tests {
         tested.state_mut().workspace.rotate(Rotation::Clockwise);
         tested.run();
         let mut turned = FloorPlan::dummy();
-        turned.outline.rotate(Rotation::Clockwise);
+        turned.rotate(Rotation::Clockwise);
         assert_eq!(plan(&tested), &turned);
         assert_eq!(steps(&tested), 1);
 
@@ -386,6 +508,70 @@ mod tests {
         assert_eq!(plan(&tested), &FloorPlan::dummy());
         assert_eq!(steps(&tested), 0);
         assert!(tested.query_by_label("Lock length").is_none());
+    }
+
+    /// The workspace with its side panel, on the tiling.
+    fn tiling_tab() -> Tested {
+        let mut workspace = Workspace::new(FloorPlan::dummy(), true);
+        workspace.open_section(Section::Tiling);
+        let state = State {
+            workspace,
+            rect: egui::Rect::NOTHING,
+        };
+        harness(state, |ui, state| {
+            egui::Panel::left("side_panel").show(ui, |ui| state.workspace.side_panel(ui));
+            egui::CentralPanel::no_frame().show(ui, |ui| state.workspace.ui(ui));
+        })
+    }
+
+    fn choose_pattern(tested: &mut Tested, name: &str) {
+        let pattern = (tested.get_by_role(egui::accesskit::Role::ComboBox)).rect();
+        click(tested, pattern.center(), egui::PointerButton::Primary);
+        tested.run();
+        let entry = (tested.get_by_role_and_label(egui::accesskit::Role::Button, name)).rect();
+        click(tested, entry.center(), egui::PointerButton::Primary);
+        tested.run_steps(10);
+    }
+
+    #[test]
+    fn choosing_a_pattern_is_a_single_step_and_shows_its_settings() {
+        let mut tested = tiling_tab();
+        assert!(tested.query_by_label("Row shift").is_none());
+        choose_pattern(&mut tested, "Offset");
+        assert_eq!(plan(&tested).tiling.pattern.selected, Pattern::Offset);
+        assert_eq!(steps(&tested), 1);
+        assert!(tested.query_all_by_label("Row shift").count() > 0);
+
+        press_shortcut(&mut tested, UNDO);
+        assert_eq!(plan(&tested), &FloorPlan::dummy());
+    }
+
+    #[test]
+    fn a_pattern_keeps_its_settings_while_another_is_selected() {
+        let mut tested = tiling_tab();
+        choose_pattern(&mut tested, "Offset");
+        (tested.state_mut().workspace.plan.tiling.pattern.offset).shift = 30.0;
+        tested.run();
+        let before = plan(&tested).clone();
+        choose_pattern(&mut tested, "Grid");
+        assert_eq!(plan(&tested).tiling.pattern.selected, Pattern::Grid);
+        choose_pattern(&mut tested, "Offset");
+        assert_eq!(plan(&tested), &before);
+    }
+
+    #[test]
+    fn the_tiles_are_laid_again_when_the_plan_changes() {
+        let mut tested = tiling_tab();
+        let count = |tested: &mut Tested| {
+            let workspace = &mut tested.state_mut().workspace;
+            workspace.layout.of(&workspace.plan).tiles.len()
+        };
+        let before = count(&mut tested);
+        tested.state_mut().workspace.plan.tiling.tile.width = 100.0;
+        tested.run();
+        assert!(count(&mut tested) > before);
+        press_shortcut(&mut tested, UNDO);
+        assert_eq!(count(&mut tested), before);
     }
 
     #[test]

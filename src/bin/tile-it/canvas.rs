@@ -1,7 +1,7 @@
 //! The canvas the outline of the room is drawn and edited on.
 
 use eframe::egui;
-use tile_it::{Edge, Orientation, Outline, Pin, Point, Vector};
+use tile_it::{Edge, FloorPlan, Layout, Orientation, Outline, Pin, Point, Region, Vector};
 
 /// Space kept free around the outline when fitting it to the canvas.
 const MARGIN: f32 = 48.0;
@@ -36,6 +36,9 @@ const FLOOR_BORDER: egui::Color32 = egui::Color32::from_gray(120);
 /// Lengths of the dashes of the border of the floor and of the gaps between
 /// them, on screen.
 const FLOOR_DASHES: (f32, f32) = (6.0, 4.0);
+const WHOLE_TILE: egui::Color32 = egui::Color32::from_rgb(104, 94, 80);
+const CUT_TILE: egui::Color32 = egui::Color32::from_rgb(72, 68, 63);
+const TILE_BORDER: egui::Color32 = egui::Color32::from_gray(28);
 const LABEL: egui::Color32 = egui::Color32::from_gray(170);
 /// Color of the pins that hold.
 const PIN: egui::Color32 = egui::Color32::from_gray(240);
@@ -384,12 +387,10 @@ impl Canvas {
         self.selection.clear();
     }
 
-    /// Show the outline as it is, with the floor: nothing of it can be
-    /// changed, and nothing tells of its pins.
-    ///
-    /// `default_inset`: the gap the flooring leaves along the edges that do
-    /// not set their own.
-    pub fn show(&mut self, ui: &mut egui::Ui, outline: &Outline, default_inset: f64) {
+    /// Show the tiles laid on the floor of a plan, with its outline: nothing of
+    /// it can be changed, and nothing tells of its pins.
+    pub fn show(&mut self, ui: &mut egui::Ui, plan: &FloorPlan, layout: &Layout) {
+        let outline = &plan.outline;
         let (canvas, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         self.cancel();
@@ -403,7 +404,8 @@ impl Canvas {
         let painter = ui.painter_at(canvas);
         painter.rect_filled(canvas, 0.0, BACKGROUND);
         grid(&painter, view, canvas);
-        floor(&painter, view, canvas, outline, default_inset);
+        floor(&painter, view, canvas, outline, plan.default_inset);
+        tiles(&painter, view, canvas, layout);
         let on_screen: Vec<egui::Pos2> = (outline.corners.iter())
             .map(|corner| view.to_screen(corner.position, canvas))
             .collect();
@@ -412,6 +414,14 @@ impl Canvas {
             painter.line_segment([start, end], (EDGE_WIDTH, OUTLINE));
             // Rounds the joint of the edges.
             painter.circle_filled(start, EDGE_WIDTH / 2.0, OUTLINE);
+        }
+        if let Some(start) = layout.start {
+            // A square, as the anchor the tiling starts from.
+            let marker = egui::Rect::from_center_size(
+                view.to_screen(start, canvas),
+                egui::Vec2::splat(2.0 * CORNER_RADIUS + 3.0),
+            );
+            painter.rect_filled(marker, 1.0, HIGHLIGHT);
         }
     }
 
@@ -1129,6 +1139,47 @@ fn degrees(angle: f64) -> String {
     format!("{}°", rounded(angle))
 }
 
+/// Fill a region of the floor with a color.
+fn fill(
+    mesh: &mut egui::Mesh,
+    view: View,
+    canvas: egui::Rect,
+    region: &Region,
+    color: egui::Color32,
+) {
+    for triangle in region.triangles() {
+        let first = mesh.vertices.len() as u32;
+        for corner in triangle {
+            mesh.colored_vertex(view.to_screen(corner, canvas), color);
+        }
+        mesh.add_triangle(first, first + 1, first + 2);
+    }
+}
+
+/// Draw the tiles, those that are cut in another shade.
+fn tiles(painter: &egui::Painter, view: View, canvas: egui::Rect, layout: &Layout) {
+    let mut mesh = egui::Mesh::default();
+    let mut borders = Vec::new();
+    for tile in &layout.tiles {
+        let color = match tile.is_cut {
+            true => CUT_TILE,
+            false => WHOLE_TILE,
+        };
+        for piece in &tile.pieces {
+            fill(&mut mesh, view, canvas, piece, color);
+            for contour in std::iter::once(&piece.boundary).chain(&piece.holes) {
+                let ends = contour.iter().cycle().skip(1);
+                borders.extend(contour.iter().zip(ends).map(|(&start, &end)| {
+                    let ends = [start, end].map(|point| view.to_screen(point, canvas));
+                    egui::Shape::line_segment(ends, (1.0, TILE_BORDER))
+                }));
+            }
+        }
+    }
+    painter.add(mesh);
+    painter.extend(borders);
+}
+
 /// Draw the surface the flooring covers: a slight tint, and a dashed border
 /// telling it from the outline where the insets of the edges move it away.
 fn floor(
@@ -1141,13 +1192,7 @@ fn floor(
     let on_screen = |point: Point| view.to_screen(point, canvas);
     for region in outline.floor(default_inset) {
         let mut mesh = egui::Mesh::default();
-        for triangle in region.triangles() {
-            let first = mesh.vertices.len() as u32;
-            for corner in triangle {
-                mesh.colored_vertex(on_screen(corner), FLOOR);
-            }
-            mesh.add_triangle(first, first + 1, first + 2);
-        }
+        fill(&mut mesh, view, canvas, &region, FLOOR);
         painter.add(mesh);
 
         for contour in std::iter::once(&region.boundary).chain(&region.holes) {

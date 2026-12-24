@@ -248,5 +248,19 @@
       }
     ]
   },
-  "default_inset": 8.0
+  "default_inset": 8.0,
+  "tiling": {
+    "tile": {
+      "length": 1286.0,
+      "width": 214.0
+    },
+    "joint": 0.0,
+    "angle": 0.0,
+    "pattern": {
+      "type": "Offset",
+      "offset": {
+        "shift": 31.0
+      }
+    }
+  }
 }

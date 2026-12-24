@@ -158,27 +158,49 @@ impl Outline {
             .collect()
     }
 
+    /// Where the corner at `index` is once its edges are moved by their insets,
+    /// as in [`Outline::floor`], with the vector of length one pointing inside
+    /// the room from it.
+    ///
+    /// When its edges are in line, it is in front of the corner, on the moved
+    /// edge that leaves it. `None` when no edge has a length.
+    pub(crate) fn floor_corner(&self, index: usize, default_inset: f64) -> Option<(Point, Vector)> {
+        let count = self.corners.len();
+        // Edges without a length are skipped, as the floor does.
+        let (next_index, next) = (index..index + count)
+            .map(|edge| edge % count)
+            .find_map(|edge| Some((edge, self.moved_edge(edge, default_inset)?)))?;
+        let previous = (index..index + count)
+            .rev()
+            .find_map(|edge| self.moved_edge(edge % count, default_inset))?;
+        let inward = (self.corner_inward(index)).or_else(|| self.edge_inward(next_index))?;
+        Some((next.end_at(next.start, &previous), inward))
+    }
+
     /// The edges with their insets. Those without a length have no direction,
     /// and are left out.
     fn moved_edges(&self, default_inset: f64) -> Vec<Moved> {
         (0..self.corners.len())
-            .filter_map(|index| {
-                let (start, end) = (self.position(index), self.position(index + 1));
-                if start.distance(end) < NEGLIGIBLE {
-                    return None;
-                }
-                let direction = (end - start).normalized()?;
-                let inward = self.edge_inward(index)?;
-                let inset = self.corners[index].edge.inset.unwrap_or(default_inset);
-                Some(Moved {
-                    start,
-                    end,
-                    direction,
-                    shift: inward * inset,
-                    inset,
-                })
-            })
+            .filter_map(|index| self.moved_edge(index, default_inset))
             .collect()
+    }
+
+    /// An edge with its inset, unless it has no length.
+    fn moved_edge(&self, index: usize, default_inset: f64) -> Option<Moved> {
+        let (start, end) = (self.position(index), self.position(index + 1));
+        if start.distance(end) < NEGLIGIBLE {
+            return None;
+        }
+        let direction = (end - start).normalized()?;
+        let inward = self.edge_inward(index)?;
+        let inset = self.corners[index].edge.inset.unwrap_or(default_inset);
+        Some(Moved {
+            start,
+            end,
+            direction,
+            shift: inward * inset,
+            inset,
+        })
     }
 }
 
