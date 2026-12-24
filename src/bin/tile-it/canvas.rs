@@ -38,8 +38,6 @@ const FLOOR_BORDER: egui::Color32 = egui::Color32::from_gray(120);
 const FLOOR_DASHES: (f32, f32) = (6.0, 4.0);
 /// Gap the flooring leaves along the edges that do not set their own.
 const DEFAULT_INSET: f64 = 0.0;
-/// Color of the selected edges, apart from the blue of what is hovered.
-const SELECTED: egui::Color32 = egui::Color32::from_rgb(240, 180, 80);
 const LABEL: egui::Color32 = egui::Color32::from_gray(170);
 /// Color of the pins that hold.
 const PIN: egui::Color32 = egui::Color32::from_gray(240);
@@ -100,11 +98,16 @@ pub struct Canvas {
     angle_labels: Vec<(usize, egui::Rect)>,
     /// What the context menu of the canvas was opened on.
     menu: Option<Hit>,
+    /// Where on the floor it was opened, for the corner it can add.
+    menu_at: Option<Point>,
     /// The value being typed.
     editor: Option<Editor>,
     /// The selected edges, the last one selected at the end: what the menu of
     /// an edge acts on.
     selection: Vec<usize>,
+    /// The edges that a click would add to the selection as a run, shown
+    /// ahead of it.
+    previewed: Vec<usize>,
     /// How many corners the outline had when the edges were selected: they are
     /// other edges once corners come or go.
     selected_among: usize,
@@ -389,8 +392,7 @@ impl Canvas {
         let clicked_on = (response.interact_pointer_pos())
             .and_then(|pointer| self.hit(outline, canvas, pointer));
         let modifiers = ui.input(|input| input.modifiers);
-        // Shift alone inserts corners.
-        let inserting = modifiers.shift && !modifiers.command;
+        let inserting = modifiers.alt;
         if self.selected_among != outline.corners.len() {
             self.selection.clear();
             self.selected_among = outline.corners.len();
@@ -402,8 +404,9 @@ impl Canvas {
         if escaped && self.editor.is_none() {
             self.selection.clear();
         }
-        // A double click with shift is two corners inserted in a row.
-        if response.double_clicked() && !modifiers.shift {
+        // A double click with a modifier is two corners inserted or two edges
+        // selected in a row.
+        if response.double_clicked() && !inserting && !modifiers.shift {
             match clicked_on {
                 Some(Hit::Edge(index)) => self.edit(outline, Target::Pin(Pin::Length(index))),
                 Some(Hit::Angle(index)) => self.edit(outline, Target::Pin(Pin::Angle(index))),
@@ -412,6 +415,8 @@ impl Canvas {
         }
         if response.secondary_clicked() {
             self.menu = clicked_on;
+            self.menu_at = (response.interact_pointer_pos())
+                .map(|pointer| self.view.to_floor(pointer, canvas));
             // The menu of an edge is the one of the selection, which an edge
             // out of it replaces.
             if let Some(Hit::Edge(edge)) = clicked_on
@@ -421,10 +426,18 @@ impl Canvas {
             }
         }
         if let Some(hit) = self.menu {
-            let mut edited = None;
-            response.context_menu(|ui| edited = menu(ui, outline, hit, &self.selection));
-            if let Some(target) = edited {
-                self.edit(outline, target);
+            let mut chosen = None;
+            response.context_menu(|ui| chosen = menu(ui, outline, hit, &self.selection));
+            match chosen {
+                Some(Chosen::Edit(target)) => self.edit(outline, target),
+                Some(Chosen::AddCorner(edge)) => {
+                    if let Some(at) = self.menu_at {
+                        outline.insert_corner(edge, on_edge(outline, edge, at));
+                        // The corners after the new one changed index.
+                        self.editor = None;
+                    }
+                }
+                None => {}
             }
         }
         // Nothing shows as hovered while panning or inserting a corner.
@@ -471,6 +484,12 @@ impl Canvas {
             Some(drag) => Some(Hit::Edge(drag.edge)),
             None => hovered,
         };
+        // With shift, a click selects the run up to the hovered edge.
+        let selects_run = modifiers.shift && !modifiers.command && self.dragged_edge.is_none();
+        self.previewed = match (hovered, self.selection.last()) {
+            (Some(Hit::Edge(edge)), Some(&from)) if selects_run => run(outline, from, edge),
+            _ => Vec::new(),
+        };
         let view = self.view;
 
         // The corners are added after the canvas, so they take the pointer
@@ -514,14 +533,15 @@ impl Canvas {
         // a sharp angle would get a miter reaching far beyond their corner.
         for (index, (&start, &end)) in edges().enumerate() {
             let is_constrained = constrained_edges.get(index) == Some(&true);
-            let is_hovered = hovered == Some(Hit::Edge(index));
+            // The edges about to be selected show as the hovered one does.
+            let is_hovered = hovered == Some(Hit::Edge(index)) || self.previewed.contains(&index);
             let width = match is_hovered {
                 true => EDGE_WIDTH + HOVERED_EDGE_GROWTH,
                 false => EDGE_WIDTH,
             };
             let color = match conflict {
                 _ if is_hovered => HIGHLIGHT,
-                _ if self.selection.contains(&index) => SELECTED,
+                _ if self.selection.contains(&index) => HIGHLIGHT,
                 Some(conflict) if conflict.has_edge(index) => CONFLICT,
                 _ if is_constrained => CONSTRAINED,
                 _ => OUTLINE,
@@ -631,28 +651,31 @@ impl Canvas {
     }
 
     /// Select what was clicked: an edge alone, or with command one more or
-    /// one less, or with command and shift all those from the last one
-    /// selected. Anything else clicked without command selects nothing.
+    /// one less, or with shift all those from the last one selected. Anything
+    /// else clicked without a modifier selects nothing, and nothing changes
+    /// with both modifiers.
     fn select(&mut self, outline: &Outline, clicked_on: Option<Hit>, modifiers: egui::Modifiers) {
-        let Some(Hit::Edge(edge)) = clicked_on else {
-            if !modifiers.command {
-                self.selection.clear();
-            }
-            return;
+        let edge = match clicked_on {
+            Some(Hit::Edge(edge)) => Some(edge),
+            _ => None,
         };
-        if !modifiers.command {
-            self.selection = vec![edge];
-        } else if !modifiers.shift {
-            match self.selection.iter().position(|&selected| selected == edge) {
-                Some(position) => drop(self.selection.remove(position)),
-                None => self.selection.push(edge),
+        match (modifiers.command, modifiers.shift, edge) {
+            (false, false, Some(edge)) => self.selection = vec![edge],
+            (false, false, None) => self.selection.clear(),
+            (true, false, Some(edge)) => {
+                match self.selection.iter().position(|&selected| selected == edge) {
+                    Some(position) => drop(self.selection.remove(position)),
+                    None => self.selection.push(edge),
+                }
             }
-        } else {
-            let from = self.selection.last().copied().unwrap_or(edge);
-            for edge in run(outline, from, edge) {
-                self.selection.retain(|&selected| selected != edge);
-                self.selection.push(edge);
+            (false, true, Some(edge)) => {
+                let from = self.selection.last().copied().unwrap_or(edge);
+                for edge in run(outline, from, edge) {
+                    self.selection.retain(|&selected| selected != edge);
+                    self.selection.push(edge);
+                }
             }
+            _ => {}
         }
     }
 
@@ -756,7 +779,7 @@ impl Canvas {
     }
 
     /// Insert a corner on the edge under the pointer when it is pressed with
-    /// shift, then let the new corner follow the pointer until it is released.
+    /// alt, then let the new corner follow the pointer until it is released.
     ///
     /// Returns where a press would insert a corner, on screen, if anywhere.
     fn insert_corners(
@@ -767,11 +790,10 @@ impl Canvas {
         canvas: egui::Rect,
     ) -> Option<egui::Pos2> {
         let view = self.view;
-        let (pointer, shift, pressed, down) = ui.input(|input| {
+        let (pointer, alt, pressed, down) = ui.input(|input| {
             (
                 input.pointer.latest_pos(),
-                // With command, shift selects edges instead.
-                input.modifiers.shift && !input.modifiers.command,
+                input.modifiers.alt,
                 input.pointer.primary_pressed(),
                 input.pointer.primary_down(),
             )
@@ -792,7 +814,7 @@ impl Canvas {
         }
 
         // The canvas is not hovered when a corner is, which takes the pointer.
-        if !shift || !canvas_response.hovered() {
+        if !alt || !canvas_response.hovered() {
             return None;
         }
         let pointer = pointer?;
@@ -1314,11 +1336,30 @@ fn run(outline: &Outline, from: usize, to: usize) -> Vec<usize> {
     }
 }
 
+/// What was chosen in a context menu that it does not do itself.
+enum Chosen {
+    /// Open the editor.
+    Edit(Target),
+    /// Add a corner on an edge, where the menu was opened.
+    AddCorner(usize),
+}
+
+/// The point of the edge leaving the corner at `edge` the closest to `point`,
+/// snapped to the millimeter.
+fn on_edge(outline: &Outline, edge: usize, point: Point) -> Point {
+    let start = outline.corners[edge].position;
+    let along = outline.corners[(edge + 1) % outline.corners.len()].position - start;
+    let ratio = match along.dot(along) {
+        length if length > 0.0 => ((point - start).dot(along) / length).clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    let on_edge = start + along * ratio;
+    Point::new(on_edge.x.round(), on_edge.y.round())
+}
+
 /// The context menu of what was hit, the one of an edge acting on all the
 /// `selection`, which it is part of.
-///
-/// Returns what to open the editor on, if asked for.
-fn menu(ui: &mut egui::Ui, outline: &mut Outline, hit: Hit, selection: &[usize]) -> Option<Target> {
+fn menu(ui: &mut egui::Ui, outline: &mut Outline, hit: Hit, selection: &[usize]) -> Option<Chosen> {
     match hit {
         Hit::Edge(edge) => {
             // The edge hit last, for the editor to open under it.
@@ -1331,7 +1372,7 @@ fn menu(ui: &mut egui::Ui, outline: &mut Outline, hit: Hit, selection: &[usize])
         Hit::Angle(index) => {
             let corner = outline.corners.get_mut(index)?;
             if edit_button(ui, "Lock angle…") {
-                return Some(Target::Pin(Pin::Angle(index)));
+                return Some(Chosen::Edit(Target::Pin(Pin::Angle(index))));
             }
             if ui.button("Unlock angle").clicked() {
                 corner.angle = None;
@@ -1343,7 +1384,7 @@ fn menu(ui: &mut egui::Ui, outline: &mut Outline, hit: Hit, selection: &[usize])
 
 /// The context menu of some edges, the last one being the one it was opened
 /// on.
-fn edges_menu(ui: &mut egui::Ui, outline: &mut Outline, edges: &[usize]) -> Option<Target> {
+fn edges_menu(ui: &mut egui::Ui, outline: &mut Outline, edges: &[usize]) -> Option<Chosen> {
     let &[.., last] = edges else {
         return None;
     };
@@ -1354,7 +1395,7 @@ fn edges_menu(ui: &mut egui::Ui, outline: &mut Outline, edges: &[usize]) -> Opti
     if several {
         ui.weak(format!("{} edges", edges.len()));
     } else if edit_button(ui, "Lock length…") {
-        return Some(Target::Pin(Pin::Length(last)));
+        return Some(Chosen::Edit(Target::Pin(Pin::Length(last))));
     }
     let unlock = match several {
         true => "Unlock lengths",
@@ -1393,11 +1434,18 @@ fn edges_menu(ui: &mut egui::Ui, outline: &mut Outline, edges: &[usize]) -> Opti
         edge.inset.is_some_and(|inset| inset >= 0.0)
     });
     if ui.radio(is_gap, "Gap…").clicked() {
-        return Some(insets(false));
+        return Some(Chosen::Edit(insets(false)));
     }
     let is_under = all(outline, &|edge| edge.inset.is_some_and(|inset| inset < 0.0));
     if ui.radio(is_under, "Goes under…").clicked() {
-        return Some(insets(true));
+        return Some(Chosen::Edit(insets(true)));
+    }
+    if !several {
+        ui.separator();
+        let shortcut = format!("{}+Click", ui.ctx().format_modifiers(egui::Modifiers::ALT));
+        if (ui.add(egui::Button::new("Add corner").shortcut_text(shortcut))).clicked() {
+            return Some(Chosen::AddCorner(last));
+        }
     }
     None
 }
@@ -1742,7 +1790,8 @@ mod tests {
     }
 
     const COMMAND: egui::Modifiers = egui::Modifiers::COMMAND;
-    const RUN: egui::Modifiers = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+    const ADD: egui::Modifiers = COMMAND;
+    const RUN: egui::Modifiers = egui::Modifiers::SHIFT;
 
     #[test]
     fn clicking_selects_an_edge_and_command_adds_or_removes_one() {
@@ -1752,21 +1801,21 @@ mod tests {
         assert_eq!(selection(&tested), [2]);
         click(&mut tested, edges[4], egui::PointerButton::Primary);
         assert_eq!(selection(&tested), [4]);
-        click_with(&mut tested, edges[1], COMMAND);
-        click_with(&mut tested, edges[2], COMMAND);
+        click_with(&mut tested, edges[1], ADD);
+        click_with(&mut tested, edges[2], ADD);
         assert_eq!(selection(&tested), [4, 1, 2]);
-        click_with(&mut tested, edges[1], COMMAND);
+        click_with(&mut tested, edges[1], ADD);
         assert_eq!(selection(&tested), [4, 2]);
 
         let nowhere = empty_space(&tested);
-        click_with(&mut tested, nowhere, COMMAND);
+        click_with(&mut tested, nowhere, ADD);
         assert_eq!(selection(&tested), [4, 2]);
         click(&mut tested, nowhere, egui::PointerButton::Primary);
         assert_eq!(selection(&tested), [0_usize; 0]);
     }
 
     #[test]
-    fn command_and_shift_select_a_run_of_edges_the_shorter_way() {
+    fn shift_selects_a_run_of_edges_the_shorter_way() {
         let mut tested = canvas();
         let edges: Vec<egui::Pos2> = (0..6).map(|index| on_edge(&tested, index)).collect();
         click(&mut tested, edges[1], egui::PointerButton::Primary);
@@ -1777,6 +1826,34 @@ mod tests {
         click(&mut tested, edges[5], egui::PointerButton::Primary);
         click_with(&mut tested, edges[1], RUN);
         assert_eq!(selection(&tested), [5, 0, 1]);
+
+        // Both modifiers together do nothing.
+        click_with(&mut tested, edges[3], COMMAND.plus(RUN));
+        assert_eq!(selection(&tested), [5, 0, 1]);
+    }
+
+    #[test]
+    fn shift_shows_the_run_a_click_would_select() {
+        let mut tested = canvas();
+        let edges: Vec<egui::Pos2> = (0..6).map(|index| on_edge(&tested, index)).collect();
+        let previewed = |tested: &Tested| tested.state().canvas.previewed.clone();
+        // Nothing to start a run from.
+        tested.event(egui::Event::ModifiersChanged(RUN));
+        tested.event(egui::Event::PointerMoved(edges[4]));
+        tested.run();
+        assert_eq!(previewed(&tested), [0_usize; 0]);
+        tested.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+
+        click(&mut tested, edges[1], egui::PointerButton::Primary);
+        tested.event(egui::Event::PointerMoved(edges[4]));
+        tested.run();
+        assert_eq!(previewed(&tested), [0_usize; 0]);
+        tested.event(egui::Event::ModifiersChanged(RUN));
+        tested.run();
+        assert_eq!(previewed(&tested), [1, 2, 3, 4]);
+        tested.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        tested.run();
+        assert_eq!(previewed(&tested), [0_usize; 0]);
     }
 
     #[test]
@@ -1798,7 +1875,7 @@ mod tests {
         let mut tested = canvas();
         let edges: Vec<egui::Pos2> = (0..6).map(|index| on_edge(&tested, index)).collect();
         click(&mut tested, edges[2], egui::PointerButton::Primary);
-        click_with(&mut tested, edges[4], COMMAND);
+        click_with(&mut tested, edges[4], ADD);
         right_click(&mut tested, edges[2]);
         assert!(tested.query_by_label("2 edges").is_some());
         assert!(tested.query_by_label_contains("Lock length").is_none());
@@ -1819,7 +1896,7 @@ mod tests {
         let mut tested = canvas();
         let edges: Vec<egui::Pos2> = (0..6).map(|index| on_edge(&tested, index)).collect();
         click(&mut tested, edges[2], egui::PointerButton::Primary);
-        click_with(&mut tested, edges[4], COMMAND);
+        click_with(&mut tested, edges[4], ADD);
         right_click(&mut tested, edges[3]);
         assert_eq!(selection(&tested), [3]);
         assert!(tested.query_by_label_contains("Lock length").is_some());
@@ -1830,7 +1907,7 @@ mod tests {
         let mut tested = canvas();
         let edges: Vec<egui::Pos2> = (0..6).map(|index| on_edge(&tested, index)).collect();
         click(&mut tested, edges[2], egui::PointerButton::Primary);
-        click_with(&mut tested, edges[3], COMMAND);
+        click_with(&mut tested, edges[3], ADD);
         right_click(&mut tested, edges[3]);
         choose(&mut tested, "Goes under");
         type_text(&mut tested, "50");
@@ -1869,6 +1946,26 @@ mod tests {
         assert_eq!(text(&tested), "");
         choose(&mut tested, "Default");
         assert_eq!(insets(&tested), [None; 6]);
+    }
+
+    #[test]
+    fn alt_and_a_click_add_a_corner_on_an_edge() {
+        let mut tested = canvas();
+        let at = on_edge(&tested, 0);
+        click_with(&mut tested, at, egui::Modifiers::ALT);
+        assert_eq!(outline(&tested).corners.len(), 7);
+        assert_eq!(outline(&tested).corners[1].position, Point::new(800.0, 0.0));
+        assert_eq!(selection(&tested), [0_usize; 0]);
+    }
+
+    #[test]
+    fn the_menu_of_an_edge_adds_a_corner_where_it_was_opened() {
+        let mut tested = canvas();
+        let at = on_edge(&tested, 0);
+        right_click(&mut tested, at);
+        choose(&mut tested, "Add corner");
+        assert_eq!(outline(&tested).corners.len(), 7);
+        assert_eq!(outline(&tested).corners[1].position, Point::new(800.0, 0.0));
     }
 
     #[test]

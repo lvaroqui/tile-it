@@ -29,6 +29,46 @@ struct App {
     path: Option<PathBuf>,
     /// Outcome of the last file operation, shown in the status bar.
     status: String,
+    /// Whether the help on the controls is unfolded.
+    help_open: bool,
+}
+
+const SAVE: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+const SAVE_AS: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
+    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+    egui::Key::S,
+);
+
+/// What the controls of the canvas are, by what they do.
+fn controls(ctx: &egui::Context) -> Vec<(&'static str, String)> {
+    let with = |modifiers: egui::Modifiers, gesture: &str| {
+        format!("{}+{gesture}", ctx.format_modifiers(modifiers))
+    };
+    vec![
+        ("Move a corner or a wall", "Drag it".to_owned()),
+        (
+            "Lock a length or an angle",
+            "Double-click an edge or a corner".to_owned(),
+        ),
+        ("Select an edge", "Click it".to_owned()),
+        (
+            "Select one more or one less",
+            with(egui::Modifiers::COMMAND, "Click"),
+        ),
+        (
+            "Select the edges up to one",
+            with(egui::Modifiers::SHIFT, "Click"),
+        ),
+        ("Add a corner", with(egui::Modifiers::ALT, "Click an edge")),
+        (
+            "Other actions",
+            "Right-click an edge or a corner".to_owned(),
+        ),
+        ("Pan", "Drag the background".to_owned()),
+        ("Zoom", "Scroll".to_owned()),
+        ("Zoom to fit", "Double-click the background".to_owned()),
+    ]
 }
 
 /// Key of the path of the last project in the eframe storage.
@@ -102,16 +142,19 @@ impl App {
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
+                let with = |ui: &egui::Ui, name: &str, shortcut| {
+                    egui::Button::new(name).shortcut_text(ui.ctx().format_shortcut(shortcut))
+                };
                 if ui.button("New").clicked() {
                     self.new_plan();
                 }
                 if ui.button("Open…").clicked() {
                     self.open();
                 }
-                if ui.button("Save").clicked() {
+                if ui.add(with(ui, "Save", &SAVE)).clicked() {
                     self.save();
                 }
-                if ui.button("Save As…").clicked() {
+                if ui.add(with(ui, "Save As…", &SAVE_AS)).clicked() {
                     self.save_as();
                 }
                 ui.separator();
@@ -150,37 +193,83 @@ impl App {
                     self.workspace.zoom_to_fit();
                 }
             });
+            ui.separator();
+            // The file being edited, cut short when the window is narrow.
+            ui.add(egui::Label::new(self.title()).truncate());
         });
     }
 
-    fn status_bar(&self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            match &self.path {
-                Some(path) => ui.label(path.display().to_string()),
-                None => ui.weak("Unsaved"),
-            };
-            if self.path.is_some() && self.workspace.is_modified() {
-                ui.weak("(modified)");
+    /// The file being edited, with an asterisk when it has changes that are
+    /// not saved.
+    fn title(&self) -> egui::RichText {
+        let modified = match self.workspace.is_modified() {
+            true => " *",
+            false => "",
+        };
+        match &self.path {
+            Some(path) => egui::RichText::new(format!("{}{modified}", path.display())),
+            None => egui::RichText::new(format!("Untitled{modified}")).weak(),
+        }
+    }
+
+    /// The help on the controls, folded in a button at the top right of the
+    /// canvas.
+    fn help(&mut self, ui: &egui::Ui, canvas: egui::Rect) {
+        let corner = canvas.right_top() + egui::vec2(-8.0, 8.0);
+        let area = |name: &str, at: egui::Pos2| {
+            egui::Area::new(ui.scope_id().with(name))
+                .order(egui::Order::Middle)
+                .pivot(egui::Align2::RIGHT_TOP)
+                .fixed_pos(at)
+        };
+        let button = area("help button", corner).show(ui.ctx(), |ui| {
+            // A button with a frame, to be seen over the canvas when folded.
+            let button = egui::Button::new(" ? ").selected(self.help_open);
+            if ui.add(button).on_hover_text("Controls").clicked() {
+                self.help_open = !self.help_open;
             }
-            if !self.status.is_empty() {
-                ui.separator();
-                ui.label(&self.status);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.weak(
-                    "Drag a corner or an edge to move it · Shift+click an edge to add a corner · \
-                     Double-click to lock · Right-click for more",
-                );
+        });
+        if !self.help_open {
+            return;
+        }
+        let below = egui::pos2(corner.x, button.response.rect.bottom() + 4.0);
+        area("help", below).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                egui::Grid::new("controls").num_columns(2).show(ui, |ui| {
+                    for (action, gesture) in controls(ui.ctx()) {
+                        ui.label(action);
+                        ui.weak(gesture);
+                        ui.end_row();
+                    }
+                });
             });
         });
+    }
+
+    /// The outcome of the last file operation.
+    fn status_bar(&self, ui: &mut egui::Ui) {
+        ui.add(egui::Label::new(&self.status).truncate());
     }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Save as first: its shortcut is the one of save with shift added.
+        if ui.input_mut(|input| input.consume_shortcut(&SAVE_AS)) {
+            self.save_as();
+        } else if ui.input_mut(|input| input.consume_shortcut(&SAVE)) {
+            self.save();
+        }
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui));
-        egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui));
-        egui::CentralPanel::no_frame().show(ui, |ui| self.workspace.ui(ui));
+        if !self.status.is_empty() {
+            egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui));
+        }
+        let canvas = egui::CentralPanel::no_frame().show(ui, |ui| {
+            let canvas = ui.available_rect_before_wrap();
+            self.workspace.ui(ui);
+            canvas
+        });
+        self.help(ui, canvas.inner);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
