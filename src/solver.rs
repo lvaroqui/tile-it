@@ -383,12 +383,20 @@ impl Outline {
         }
 
         let coordinates = system.solve(coordinates, &weights)?;
-        for (index, corner) in self.corners.iter_mut().enumerate() {
-            // Without the noise of the computation, corners coming back to
-            // where they were are exactly there, and the outline is the same.
-            let solved = point(&coordinates, index);
-            let rounded = |coordinate: f64| (coordinate / ROUNDING).round() * ROUNDING;
-            corner.position = Point::new(rounded(solved.x), rounded(solved.y));
+        // Without the noise of the computation, corners coming back to where
+        // they were are exactly there, and the outline is the same.
+        let rounded = |coordinate: f64| (coordinate / ROUNDING).round() * ROUNDING;
+        let solved: Vec<Point> = (0..self.corners.len())
+            .map(|index| point(&coordinates, index))
+            .collect();
+        // An outline whose pins already hold is left as it is, even off the
+        // positions that the rounding gives.
+        let moved = (self.corners.iter().zip(&solved))
+            .any(|(corner, solved)| corner.position.distance(*solved) > ROUNDING);
+        if moved {
+            for (corner, solved) in self.corners.iter_mut().zip(solved) {
+                corner.position = Point::new(rounded(solved.x), rounded(solved.y));
+            }
         }
         Ok(())
     }
@@ -576,6 +584,17 @@ mod tests {
         assert_close(outline.corners[0].position.x, 250.0);
         assert_close(outline.corners[1].position.x, 3750.0);
         assert_eq!(outline.corners[2], rectangle().corners[2]);
+    }
+
+    #[test]
+    fn pins_that_hold_leave_the_outline_alone_to_the_last_digit() {
+        let mut outline = rigid_rectangle();
+        for corner in &mut outline.corners {
+            corner.position = corner.position + crate::Vector::new(0.123456789, 0.987654321);
+        }
+        let start = outline.clone();
+        assert_eq!(outline.solve(&[]), Ok(()));
+        assert_eq!(outline, start);
     }
 
     #[test]
