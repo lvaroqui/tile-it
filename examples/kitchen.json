@@ -255,11 +255,12 @@
       "width": 214.0
     },
     "joint": 0.0,
+    "saw": 3.0,
     "angle": 0.0,
     "pattern": {
       "type": "Offset",
       "offset": {
-        "shift": 31.0
+        "shift": 30.0
       }
     }
   }
