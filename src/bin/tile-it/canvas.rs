@@ -29,6 +29,15 @@ const OUTLINE: egui::Color32 = egui::Color32::from_gray(215);
 /// Color of an edge whose length and direction are both set by the pins: a
 /// muted green, to tell it apart without drawing the eye.
 const CONSTRAINED: egui::Color32 = egui::Color32::from_rgb(140, 190, 160);
+/// Tint of the surface the flooring covers, over the background and the grid.
+const FLOOR: egui::Color32 = egui::Color32::from_rgba_premultiplied(14, 14, 12, 14);
+/// Color of the border of the floor, where it is not the outline.
+const FLOOR_BORDER: egui::Color32 = egui::Color32::from_gray(120);
+/// Lengths of the dashes of the border of the floor and of the gaps between
+/// them, on screen.
+const FLOOR_DASHES: (f32, f32) = (6.0, 4.0);
+/// Gap the flooring leaves along the edges that do not set their own.
+const DEFAULT_INSET: f64 = 0.0;
 const LABEL: egui::Color32 = egui::Color32::from_gray(170);
 /// Color of the pins that hold.
 const PIN: egui::Color32 = egui::Color32::from_gray(240);
@@ -371,6 +380,7 @@ impl Canvas {
         let painter = ui.painter_at(canvas);
         painter.rect_filled(canvas, 0.0, BACKGROUND);
         grid(&painter, view, canvas);
+        floor(&painter, view, canvas, outline);
 
         let on_screen: Vec<egui::Pos2> = (outline.corners.iter())
             .map(|corner| view.to_screen(corner.position, canvas))
@@ -917,6 +927,37 @@ fn millimeters(length: f64) -> String {
 
 fn degrees(angle: f64) -> String {
     format!("{}°", rounded(angle))
+}
+
+/// Draw the surface the flooring covers: a slight tint, and a dashed border
+/// telling it from the outline where the insets of the edges move it away.
+fn floor(painter: &egui::Painter, view: View, canvas: egui::Rect, outline: &Outline) {
+    let on_screen = |point: Point| view.to_screen(point, canvas);
+    for region in outline.floor(DEFAULT_INSET) {
+        let mut mesh = egui::Mesh::default();
+        for triangle in region.triangles() {
+            let first = mesh.vertices.len() as u32;
+            for corner in triangle {
+                mesh.colored_vertex(on_screen(corner), FLOOR);
+            }
+            mesh.add_triangle(first, first + 1, first + 2);
+        }
+        painter.add(mesh);
+
+        for contour in std::iter::once(&region.boundary).chain(&region.holes) {
+            // Closed by coming back to its first point.
+            let path: Vec<egui::Pos2> = (contour.iter().chain(contour.first()))
+                .map(|&point| on_screen(point))
+                .collect();
+            let (dash, gap) = FLOOR_DASHES;
+            painter.extend(egui::Shape::dashed_line(
+                &path,
+                (1.0, FLOOR_BORDER),
+                dash,
+                gap,
+            ));
+        }
+    }
 }
 
 /// A text of a label.

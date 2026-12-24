@@ -4,6 +4,7 @@
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::float::single::SingleFloatOverlay;
+use i_triangle::float::triangulatable::Triangulatable;
 
 use crate::Outline;
 use crate::geometry::{Point, Vector, intersection, signed_area};
@@ -24,6 +25,23 @@ impl Region {
             .map(|hole| signed_area(hole).abs())
             .sum();
         signed_area(&self.boundary).abs() - holes
+    }
+
+    /// The region cut in triangles, to draw it: it is not convex in general.
+    pub fn triangles(&self) -> Vec<[Point; 3]> {
+        let contour = |points: &Vec<Point>| points.iter().map(|point| [point.x, point.y]).collect();
+        let shape: Vec<Vec<[f64; 2]>> = std::iter::once(&self.boundary)
+            .chain(&self.holes)
+            .map(contour)
+            .collect();
+        let triangulation = shape.triangulate().to_triangulation::<u32>();
+        let point = |index: u32| {
+            let [x, y] = triangulation.points[index as usize];
+            Point::new(x, y)
+        };
+        (triangulation.indices.as_chunks::<3>().0.iter())
+            .map(|triangle| [point(triangle[0]), point(triangle[1]), point(triangle[2])])
+            .collect()
     }
 }
 
@@ -374,6 +392,20 @@ mod tests {
         assert_eq!(floor.len(), 2, "{floor:?}");
         for region in &floor {
             assert_close(region.area(), 280.0 * 280.0);
+        }
+    }
+
+    #[test]
+    fn the_triangles_of_a_region_cover_it() {
+        let mut outline = lip();
+        inset(&mut outline, &[4], -50.0);
+        for region in outline.floor(10.0) {
+            let triangles = region.triangles();
+            assert!(triangles.len() >= region.boundary.len() - 2);
+            let covered: f64 = (triangles.iter())
+                .map(|triangle| signed_area(triangle).abs())
+                .sum();
+            assert_close(covered, region.area());
         }
     }
 
