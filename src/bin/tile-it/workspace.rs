@@ -308,6 +308,12 @@ impl Workspace {
                 ui.label(count.to_string());
                 ui.end_row();
             }
+            ui.strong("Total needed").on_hover_text(
+                "With the cuts reused where they fit without being turned, \
+                 which would reverse their clips",
+            );
+            ui.strong(layout.needed.to_string());
+            ui.end_row();
         });
     }
 

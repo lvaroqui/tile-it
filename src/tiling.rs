@@ -131,6 +131,13 @@ pub struct Layout {
     /// Where the corner of the first tile is. `None` without any floor.
     pub start: Option<Point>,
     pub tiles: Vec<LaidTile>,
+    /// How many tiles it takes, cutting several pieces out of the same tile
+    /// where possible.
+    ///
+    /// No piece is turned, which would put the clips of its sides the wrong way
+    /// around. The width of the saw is not counted, and a better choice of the
+    /// pieces to cut together may exist.
+    pub needed: usize,
 }
 
 impl Layout {
@@ -303,6 +310,95 @@ impl RowFloor {
     }
 }
 
+/// A piece to cut out of a tile.
+struct Piece {
+    /// Its contours in the frame of the rows, from the corner of the tile.
+    ///
+    /// As a piece is not turned, and its sides that are not cut have to be
+    /// sides of the tile it comes from, this is also where to cut it in any
+    /// other tile.
+    contours: Vec<Vec<[f64; 2]>>,
+    min: [f64; 2],
+    max: [f64; 2],
+    area: f64,
+}
+
+impl Piece {
+    fn new(region: &Region, at: Point, frame: &Frame) -> Self {
+        let (mut min, mut max) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        let mut to_tile = |&point: &Point| {
+            let from_corner = frame.to_rows(point) - at;
+            let point = [from_corner.x, from_corner.y];
+            for axis in 0..2 {
+                min[axis] = min[axis].min(point[axis]);
+                max[axis] = max[axis].max(point[axis]);
+            }
+            point
+        };
+        let contours = (std::iter::once(&region.boundary).chain(&region.holes))
+            .map(|contour| contour.iter().map(&mut to_tile).collect())
+            .collect();
+        Self {
+            contours,
+            min,
+            max,
+            area: region.area(),
+        }
+    }
+
+    /// Whether both pieces take some of the same part of a tile.
+    fn overlaps(&self, other: &Self) -> bool {
+        let apart = (0..2).any(|axis| {
+            self.max[axis].min(other.max[axis]) - self.min[axis].max(other.min[axis])
+                < NEGLIGIBLE_OVERLAP
+        });
+        if apart {
+            return false;
+        }
+        let common =
+            (self.contours).overlay(&other.contours, OverlayRule::Intersect, FillRule::NonZero);
+        let area = |contour: &Vec<[f64; 2]>| {
+            let points: Vec<Point> = contour.iter().map(|&[x, y]| Point::new(x, y)).collect();
+            signed_area(&points)
+        };
+        // Holes turn the other way, and take their area away.
+        let common: f64 = (common.iter())
+            .map(|shape| shape.iter().map(area).sum::<f64>().abs())
+            .sum();
+        common > NEGLIGIBLE_AREA
+    }
+}
+
+/// How many tiles to cut to get all the pieces.
+///
+/// Each piece, from the largest one, is cut out of the first tile that still
+/// has the part it needs.
+fn tiles_to_cut(mut pieces: Vec<Piece>, tile: Tile) -> usize {
+    struct CutTile<'a> {
+        left: f64,
+        pieces: Vec<&'a Piece>,
+    }
+    pieces.sort_by(|a, b| b.area.total_cmp(&a.area));
+    let mut cut_tiles: Vec<CutTile> = Vec::new();
+    for piece in &pieces {
+        let from = cut_tiles.iter_mut().find(|cut| {
+            piece.area <= cut.left + NEGLIGIBLE_AREA
+                && !cut.pieces.iter().any(|other| piece.overlaps(other))
+        });
+        match from {
+            Some(cut) => {
+                cut.left -= piece.area;
+                cut.pieces.push(piece);
+            }
+            None => cut_tiles.push(CutTile {
+                left: tile.length * tile.width - piece.area,
+                pieces: vec![piece],
+            }),
+        }
+    }
+    cut_tiles.len()
+}
+
 /// Whether a segment goes through the inside of the box from `min` to `max`.
 fn crosses(start: [f64; 2], end: [f64; 2], min: [f64; 2], max: [f64; 2]) -> bool {
     // The part of the segment inside the box, as ratios of its length.
@@ -348,12 +444,25 @@ impl FloorPlan {
 
         let frame = Frame::new(start, inward, self.tiling.angle);
         let floor = RowFloor::new(&floor, &frame);
-        let tiles = (self.tiling.pattern.place(&floor, tile, joint).into_iter())
-            .filter_map(|at| floor.cut(at, tile, &frame))
-            .collect();
+        let mut tiles = Vec::new();
+        let mut cut_pieces = Vec::new();
+        let mut whole_count = 0;
+        for at in self.tiling.pattern.place(&floor, tile, joint) {
+            let Some(laid) = floor.cut(at, tile, &frame) else {
+                continue;
+            };
+            if laid.is_cut {
+                let pieces = laid.pieces.iter();
+                cut_pieces.extend(pieces.map(|piece| Piece::new(piece, at, &frame)));
+            } else {
+                whole_count += 1;
+            }
+            tiles.push(laid);
+        }
         Layout {
             start: Some(start),
             tiles,
+            needed: whole_count + tiles_to_cut(cut_pieces, tile),
         }
     }
 }
@@ -491,6 +600,32 @@ mod tests {
     }
 
     #[test]
+    fn both_ends_of_a_tile_are_used_but_never_turned() {
+        // Every row of a grid ends with the same part of a tile, and the other
+        // part would have to be turned to be of use.
+        let mut plan = plan(&SQUARE, 400.0, 250.0);
+        assert_eq!((counts(&plan), plan.layout().needed), ((8, 4), 12));
+        // Every other row now starts with the other part.
+        plan.tiling.pattern = offset(50.0);
+        assert_eq!((counts(&plan), plan.layout().needed), ((8, 4), 10));
+        // The start and the end of the rows are longer than a tile together.
+        plan.tiling.tile.length = 900.0;
+        assert_eq!((counts(&plan), plan.layout().needed), ((2, 6), 6));
+    }
+
+    #[test]
+    fn slanted_cuts_share_a_tile_when_they_fit() {
+        // The walls on both sides lean the same way: each row ends with what
+        // is cut at its start.
+        let room = [(0.0, 0.0), (1000.0, 0.0), (1200.0, 200.0), (200.0, 200.0)];
+        let mut plan = plan(&room, 500.0, 200.0);
+        assert_eq!((counts(&plan), plan.layout().needed), ((1, 2), 2));
+        // Leaning toward each other, they need the same part of the tiles.
+        plan.outline.corners[2].position = Point::new(800.0, 200.0);
+        assert_eq!((counts(&plan), plan.layout().needed), ((0, 2), 2));
+    }
+
+    #[test]
     fn tiles_cover_the_whole_floor_at_any_angle() {
         let mut plan = FloorPlan::from_json(include_str!("../examples/kitchen.json")).unwrap();
         plan.tiling = Tiling::default();
@@ -505,6 +640,9 @@ mod tests {
                     "{pattern:?} {angle}"
                 );
                 assert!(layout.whole_count() > 0);
+                let tile = plan.tiling.tile;
+                assert!(layout.needed as f64 * tile.length * tile.width >= floor);
+                assert!(layout.needed <= layout.tiles.len());
             }
         }
     }
