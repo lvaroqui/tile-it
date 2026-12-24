@@ -18,6 +18,9 @@ pub struct Tiling {
     /// Width of the joint between two tiles, in millimeters. There is none
     /// along the edges of the floor.
     pub joint: f64,
+    /// Width of what the saw takes away between two pieces cut out of the same
+    /// tile, in millimeters.
+    pub saw: f64,
     /// Direction of the rows, in degrees from the horizontal, growing
     /// clockwise on screen.
     pub angle: f64,
@@ -104,6 +107,7 @@ impl Default for Tiling {
                 width: 200.0,
             },
             joint: 0.0,
+            saw: 3.0,
             angle: 0.0,
             pattern: PatternSettings::default(),
         }
@@ -114,6 +118,7 @@ impl Tiling {
     /// Bounds of both sides of a tile: smaller ones would be too many.
     pub const SIDE_RANGE: RangeInclusive<f64> = 50.0..=3000.0;
     pub const JOINT_RANGE: RangeInclusive<f64> = 0.0..=20.0;
+    pub const SAW_RANGE: RangeInclusive<f64> = 0.0..=10.0;
     /// The other half turn gives the same rows.
     pub const ANGLE_RANGE: RangeInclusive<f64> = 0.0..=180.0;
 
@@ -135,8 +140,7 @@ pub struct Layout {
     /// where possible.
     ///
     /// No piece is turned, which would put the clips of its sides the wrong way
-    /// around. The width of the saw is not counted, and a better choice of the
-    /// pieces to cut together may exist.
+    /// around. A better choice of the pieces to cut together may exist.
     pub needed: usize,
 }
 
@@ -346,13 +350,37 @@ impl Piece {
         }
     }
 
-    /// Whether both pieces take some of the same part of a tile.
-    fn overlaps(&self, other: &Self) -> bool {
+    /// The segments of its contours.
+    fn sides(&self) -> impl Iterator<Item = (Point, Point)> {
+        self.contours.iter().flat_map(|contour| {
+            let point = |&[x, y]: &[f64; 2]| Point::new(x, y);
+            let ends = contour.iter().cycle().skip(1);
+            contour.iter().map(point).zip(ends.map(point))
+        })
+    }
+
+    /// Whether a corner of this piece is closer than `distance` to a side of
+    /// the other.
+    fn has_corner_near(&self, other: &Self, distance: f64) -> bool {
+        self.sides().any(|(corner, _)| {
+            (other.sides()).any(|(start, end)| distance_to_segment(corner, start, end) < distance)
+        })
+    }
+
+    /// Whether both pieces can be cut out of the same tile, by a saw taking
+    /// `saw` millimeters away between them.
+    fn fits_with(&self, other: &Self, saw: f64) -> bool {
+        // Pieces apart by the exact width fit, whatever the rounding.
+        let gap = saw - NEGLIGIBLE_OVERLAP;
         let apart = (0..2).any(|axis| {
-            self.max[axis].min(other.max[axis]) - self.min[axis].max(other.min[axis])
-                < NEGLIGIBLE_OVERLAP
+            self.min[axis].max(other.min[axis]) - self.max[axis].min(other.max[axis]) > gap
         });
         if apart {
+            return true;
+        }
+        // The closest points of two pieces that do not overlap include a corner
+        // of either.
+        if self.has_corner_near(other, gap) || other.has_corner_near(self, gap) {
             return false;
         }
         let common =
@@ -365,15 +393,27 @@ impl Piece {
         let common: f64 = (common.iter())
             .map(|shape| shape.iter().map(area).sum::<f64>().abs())
             .sum();
-        common > NEGLIGIBLE_AREA
+        common <= NEGLIGIBLE_AREA
     }
 }
 
-/// How many tiles to cut to get all the pieces.
+fn distance_to_segment(point: Point, start: Point, end: Point) -> f64 {
+    let along = end - start;
+    let ratio = (point - start).dot(along) / along.dot(along);
+    // A segment without length has no direction to project on.
+    let ratio = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    point.distance(start + along * ratio)
+}
+
+/// How many tiles to cut to get all the pieces, with a saw of a given width.
 ///
 /// Each piece, from the largest one, is cut out of the first tile that still
 /// has the part it needs.
-fn tiles_to_cut(mut pieces: Vec<Piece>, tile: Tile) -> usize {
+fn tiles_to_cut(mut pieces: Vec<Piece>, tile: Tile, saw: f64) -> usize {
     struct CutTile<'a> {
         left: f64,
         pieces: Vec<&'a Piece>,
@@ -383,7 +423,7 @@ fn tiles_to_cut(mut pieces: Vec<Piece>, tile: Tile) -> usize {
     for piece in &pieces {
         let from = cut_tiles.iter_mut().find(|cut| {
             piece.area <= cut.left + NEGLIGIBLE_AREA
-                && !cut.pieces.iter().any(|other| piece.overlaps(other))
+                && cut.pieces.iter().all(|other| piece.fits_with(other, saw))
         });
         match from {
             Some(cut) => {
@@ -441,6 +481,7 @@ impl FloorPlan {
             width: clamped(self.tiling.tile.width, Tiling::SIDE_RANGE),
         };
         let joint = clamped(self.tiling.joint, Tiling::JOINT_RANGE);
+        let saw = clamped(self.tiling.saw, Tiling::SAW_RANGE);
 
         let frame = Frame::new(start, inward, self.tiling.angle);
         let floor = RowFloor::new(&floor, &frame);
@@ -462,7 +503,7 @@ impl FloorPlan {
         Layout {
             start: Some(start),
             tiles,
-            needed: whole_count + tiles_to_cut(cut_pieces, tile),
+            needed: whole_count + tiles_to_cut(cut_pieces, tile, saw),
         }
     }
 }
@@ -604,6 +645,7 @@ mod tests {
         // Every row of a grid ends with the same part of a tile, and the other
         // part would have to be turned to be of use.
         let mut plan = plan(&SQUARE, 400.0, 250.0);
+        plan.tiling.saw = 0.0;
         assert_eq!((counts(&plan), plan.layout().needed), ((8, 4), 12));
         // Every other row now starts with the other part.
         plan.tiling.pattern = offset(50.0);
@@ -614,12 +656,40 @@ mod tests {
     }
 
     #[test]
+    fn pieces_sharing_a_tile_leave_the_width_of_the_saw() {
+        // Rows start with 200 of a tile or end with 197 of it: 3 are left.
+        let room = [(0.0, 0.0), (997.0, 0.0), (997.0, 1000.0), (0.0, 1000.0)];
+        let mut plan = plan(&room, 400.0, 250.0);
+        plan.tiling.pattern = offset(50.0);
+        for (saw, needed) in [(0.0, 10), (3.0, 10), (3.1, 12)] {
+            plan.tiling.saw = saw;
+            assert_eq!(plan.layout().needed, needed, "{saw}");
+        }
+    }
+
+    #[test]
+    fn the_width_of_the_saw_counts_across_a_slanted_cut() {
+        // The slanted sides of the pieces are 10 apart along the rows, which
+        // is 7.07 straight across them.
+        let room = [(0.0, 0.0), (990.0, 0.0), (1190.0, 200.0), (200.0, 200.0)];
+        let mut plan = plan(&room, 500.0, 200.0);
+        for (saw, needed) in [(7.0, 2), (7.1, 3)] {
+            plan.tiling.saw = saw;
+            assert_eq!(plan.layout().needed, needed, "{saw}");
+        }
+    }
+
+    #[test]
     fn slanted_cuts_share_a_tile_when_they_fit() {
         // The walls on both sides lean the same way: each row ends with what
         // is cut at its start.
         let room = [(0.0, 0.0), (1000.0, 0.0), (1200.0, 200.0), (200.0, 200.0)];
         let mut plan = plan(&room, 500.0, 200.0);
+        plan.tiling.saw = 0.0;
         assert_eq!((counts(&plan), plan.layout().needed), ((1, 2), 2));
+        // Cut along the same line, they leave nothing to the saw.
+        plan.tiling.saw = 1.0;
+        assert_eq!(plan.layout().needed, 3);
         // Leaning toward each other, they need the same part of the tiles.
         plan.outline.corners[2].position = Point::new(800.0, 200.0);
         assert_eq!((counts(&plan), plan.layout().needed), ((0, 2), 2));
@@ -701,6 +771,7 @@ mod tests {
     fn the_settings_are_saved() {
         let mut plan = plan(&SQUARE, 300.0, 100.0);
         plan.tiling.joint = 3.0;
+        plan.tiling.saw = 2.0;
         plan.tiling.angle = 30.0;
         // The settings of a pattern that is not selected are saved too.
         plan.tiling.pattern = offset(20.0);

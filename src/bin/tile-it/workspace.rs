@@ -251,6 +251,11 @@ impl Workspace {
                 millimeters(&mut tiling.joint, Tiling::JOINT_RANGE, 0.1),
             );
             row(
+                "Saw width",
+                "Lost between two pieces cut out of the same tile",
+                millimeters(&mut tiling.saw, Tiling::SAW_RANGE, 0.1),
+            );
+            row(
                 "Angle",
                 "Direction of the rows, clockwise from the horizontal",
                 egui::DragValue::new(&mut tiling.angle)
