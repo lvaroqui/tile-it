@@ -36,6 +36,14 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FloorPlan {
     pub outline: Outline,
+    /// The gap left between the flooring and the edges of the outline that
+    /// do not set their own [inset](Edge::inset), in millimeters.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub default_inset: f64,
+}
+
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
 }
 
 impl FloorPlan {
@@ -59,7 +67,13 @@ impl FloorPlan {
         corners[3].angle = Some(270.0);
         Self {
             outline: Outline { corners },
+            default_inset: 0.0,
         }
+    }
+
+    /// The surface the flooring covers, see [`Outline::floor`].
+    pub fn floor(&self) -> Vec<Region> {
+        self.outline.floor(self.default_inset)
     }
 
     pub fn to_json(&self) -> Result<String> {
@@ -139,6 +153,7 @@ mod tests {
         };
         let expected = FloorPlan {
             outline: Outline { corners },
+            default_inset: 0.0,
         };
         assert_eq!(FloorPlan::from_json(json).unwrap(), expected);
     }
@@ -160,5 +175,18 @@ mod tests {
     fn rejects_an_unknown_version() {
         let result = FloorPlan::from_json(r#"{"version": "V999", "outline": {"corners": []}}"#);
         assert!(matches!(result, Err(Error::Json(_))));
+    }
+
+    #[test]
+    fn the_default_inset_is_saved_when_there_is_one() {
+        let mut plan = FloorPlan::dummy();
+        assert!(!plan.to_json().unwrap().contains("default_inset"));
+        plan.default_inset = 8.0;
+        let json = plan.to_json().unwrap();
+        assert!(json.contains("default_inset"));
+        assert_eq!(FloorPlan::from_json(&json).unwrap(), plan);
+        let bare: f64 = FloorPlan::dummy().floor().iter().map(Region::area).sum();
+        let inset: f64 = plan.floor().iter().map(Region::area).sum();
+        assert!(inset < bare);
     }
 }

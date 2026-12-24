@@ -36,8 +36,6 @@ const FLOOR_BORDER: egui::Color32 = egui::Color32::from_gray(120);
 /// Lengths of the dashes of the border of the floor and of the gaps between
 /// them, on screen.
 const FLOOR_DASHES: (f32, f32) = (6.0, 4.0);
-/// Gap the flooring leaves along the edges that do not set their own.
-const DEFAULT_INSET: f64 = 0.0;
 const LABEL: egui::Color32 = egui::Color32::from_gray(170);
 /// Color of the pins that hold.
 const PIN: egui::Color32 = egui::Color32::from_gray(240);
@@ -386,7 +384,53 @@ impl Canvas {
         self.selection.clear();
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, outline: &mut Outline) {
+    /// Show the outline as it is, with the floor: nothing of it can be
+    /// changed, and nothing tells of its pins.
+    ///
+    /// `default_inset`: the gap the flooring leaves along the edges that do
+    /// not set their own.
+    pub fn show(&mut self, ui: &mut egui::Ui, outline: &Outline, default_inset: f64) {
+        let (canvas, response) =
+            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        self.cancel();
+        if response.double_clicked() {
+            self.zoom_to_fit();
+        }
+        self.fit_view(outline, canvas);
+        self.pan_and_zoom(ui, &response, canvas);
+        let view = self.view;
+
+        let painter = ui.painter_at(canvas);
+        painter.rect_filled(canvas, 0.0, BACKGROUND);
+        grid(&painter, view, canvas);
+        floor(&painter, view, canvas, outline, default_inset);
+        let on_screen: Vec<egui::Pos2> = (outline.corners.iter())
+            .map(|corner| view.to_screen(corner.position, canvas))
+            .collect();
+        for (index, &start) in on_screen.iter().enumerate() {
+            let end = on_screen[(index + 1) % on_screen.len()];
+            painter.line_segment([start, end], (EDGE_WIDTH, OUTLINE));
+            // Rounds the joint of the edges.
+            painter.circle_filled(start, EDGE_WIDTH / 2.0, OUTLINE);
+        }
+    }
+
+    /// Fit the view to the outline when asked to, or when the canvas it was
+    /// fitted to is resized.
+    fn fit_view(&mut self, outline: &Outline, canvas: egui::Rect) {
+        if self.fit == Fit::Pending
+            || matches!(self.fit, Fit::Fitted(size) if size != canvas.size())
+        {
+            self.view = View::fit(outline, canvas.size());
+            self.fit = Fit::Fitted(canvas.size());
+        }
+    }
+
+    /// Show the outline and let it be edited.
+    ///
+    /// `default_inset`: the gap the flooring leaves along the edges that do
+    /// not set their own.
+    pub fn ui(&mut self, ui: &mut egui::Ui, outline: &mut Outline, default_inset: f64) {
         let (canvas, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         let clicked_on = (response.interact_pointer_pos())
@@ -463,12 +507,7 @@ impl Canvas {
         }
         // The view is not fitted again while the outline is edited: it would
         // move under the pointer.
-        if self.fit == Fit::Pending
-            || matches!(self.fit, Fit::Fitted(size) if size != canvas.size())
-        {
-            self.view = View::fit(outline, canvas.size());
-            self.fit = Fit::Fitted(canvas.size());
-        }
+        self.fit_view(outline, canvas);
         self.held_corners.clear();
         let insertion_preview = self.insert_corners(ui, &response, outline, canvas);
         // The drag that follows an insertion moves the new corner.
@@ -515,7 +554,7 @@ impl Canvas {
         let painter = ui.painter_at(canvas);
         painter.rect_filled(canvas, 0.0, BACKGROUND);
         grid(&painter, view, canvas);
-        floor(&painter, view, canvas, outline);
+        floor(&painter, view, canvas, outline, default_inset);
 
         let on_screen: Vec<egui::Pos2> = (outline.corners.iter())
             .map(|corner| view.to_screen(corner.position, canvas))
@@ -1092,9 +1131,15 @@ fn degrees(angle: f64) -> String {
 
 /// Draw the surface the flooring covers: a slight tint, and a dashed border
 /// telling it from the outline where the insets of the edges move it away.
-fn floor(painter: &egui::Painter, view: View, canvas: egui::Rect, outline: &Outline) {
+fn floor(
+    painter: &egui::Painter,
+    view: View,
+    canvas: egui::Rect,
+    outline: &Outline,
+    default_inset: f64,
+) {
     let on_screen = |point: Point| view.to_screen(point, canvas);
-    for region in outline.floor(DEFAULT_INSET) {
+    for region in outline.floor(default_inset) {
         let mut mesh = egui::Mesh::default();
         for triangle in region.triangles() {
             let first = mesh.vertices.len() as u32;
@@ -1502,7 +1547,7 @@ mod tests {
         };
         harness(state, |ui, state| {
             state.rect = ui.available_rect_before_wrap();
-            state.canvas.ui(ui, &mut state.outline);
+            state.canvas.ui(ui, &mut state.outline, 0.0);
         })
     }
 

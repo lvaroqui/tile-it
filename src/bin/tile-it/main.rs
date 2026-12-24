@@ -31,6 +31,11 @@ struct App {
     status: String,
     /// Whether the help on the controls is unfolded.
     help_open: bool,
+    /// Whether the window was asked to close with work not saved, which is
+    /// being asked about.
+    quitting: bool,
+    /// Whether the window may close with work not saved.
+    quit_confirmed: bool,
 }
 
 const SAVE: egui::KeyboardShortcut =
@@ -73,6 +78,8 @@ fn controls(ctx: &egui::Context) -> Vec<(&'static str, String)> {
 
 /// Key of the path of the last project in the eframe storage.
 const LAST_PROJECT_KEY: &str = "last_project";
+/// Key of the section of the side panel last unfolded in the eframe storage.
+const SECTION_KEY: &str = "section";
 
 impl App {
     /// Start on the project that was open when the app was last closed, if any.
@@ -84,6 +91,10 @@ impl App {
         if let Some(path) = last_project {
             app.load_from(path);
         }
+        let section = (cc.storage).and_then(|storage| eframe::get_value(storage, SECTION_KEY));
+        if let Some(section) = section {
+            app.workspace.open_section(section);
+        }
         app
     }
 
@@ -92,9 +103,16 @@ impl App {
     }
 
     fn new_plan(&mut self) {
-        self.workspace = Workspace::new(FloorPlan::dummy(), false);
+        self.replace_plan(FloorPlan::dummy(), false);
         self.path = None;
         self.status.clear();
+    }
+
+    /// Start on another plan, on the section the side panel is on.
+    fn replace_plan(&mut self, plan: FloorPlan, saved: bool) {
+        let section = self.workspace.section();
+        self.workspace = Workspace::new(plan, saved);
+        self.workspace.open_section(section);
     }
 
     fn open(&mut self) {
@@ -106,7 +124,7 @@ impl App {
     fn load_from(&mut self, path: PathBuf) {
         match FloorPlan::load(&path) {
             Ok(plan) => {
-                self.workspace = Workspace::new(plan, true);
+                self.replace_plan(plan, true);
                 self.status = format!("Loaded {}", path.display());
                 self.path = Some(path);
             }
@@ -246,6 +264,50 @@ impl App {
         });
     }
 
+    /// Hold the window open when it is asked to close with work not saved,
+    /// and ask what to do of that work.
+    fn confirm_quit(&mut self, ui: &egui::Ui) {
+        let close_requested = ui.input(|input| input.viewport().close_requested());
+        if close_requested && !self.quit_confirmed && self.workspace.has_unsaved_work() {
+            ui.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.quitting = true;
+        }
+        if !self.quitting {
+            return;
+        }
+        let mut quit = false;
+        let modal = egui::Modal::new(ui.scope_id().with("quit")).show(ui.ctx(), |ui| {
+            ui.heading("Save the changes before quitting?");
+            ui.label(match &self.path {
+                Some(path) => format!("{} has changes that are not saved.", path.display()),
+                None => "This plan was never saved.".to_owned(),
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    self.save();
+                    // Not when saving failed, or its dialog was dismissed.
+                    quit = !self.workspace.has_unsaved_work();
+                    self.quitting = quit;
+                }
+                if ui.button("Quit without saving").clicked() {
+                    quit = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.quitting = false;
+                }
+            });
+        });
+        if modal.should_close() {
+            self.quitting = false;
+        }
+        if quit {
+            self.quitting = false;
+            self.quit_confirmed = true;
+            ui.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     /// The outcome of the last file operation.
     fn status_bar(&self, ui: &mut egui::Ui) {
         ui.add(egui::Label::new(&self.status).truncate());
@@ -254,6 +316,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.confirm_quit(ui);
         // Save as first: its shortcut is the one of save with shift added.
         if ui.input_mut(|input| input.consume_shortcut(&SAVE_AS)) {
             self.save_as();
@@ -264,6 +327,9 @@ impl eframe::App for App {
         if !self.status.is_empty() {
             egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui));
         }
+        egui::Panel::left("side_panel")
+            .resizable(false)
+            .show(ui, |ui| self.workspace.side_panel(ui));
         let canvas = egui::CentralPanel::no_frame().show(ui, |ui| {
             let canvas = ui.available_rect_before_wrap();
             self.workspace.ui(ui);
@@ -274,5 +340,6 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, LAST_PROJECT_KEY, &self.path);
+        eframe::set_value(storage, SECTION_KEY, &self.workspace.section());
     }
 }

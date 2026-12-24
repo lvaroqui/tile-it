@@ -2,6 +2,7 @@
 
 use eframe::egui;
 use history_tree::History;
+use serde::{Deserialize, Serialize};
 use tile_it::{FloorPlan, Rotation};
 
 use crate::canvas::Canvas;
@@ -16,8 +17,28 @@ pub const REDO: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
 const REDO_WITH_Y: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Y);
 
+/// A part of the work on a plan, each with its section of the side panel.
+#[derive(Default, Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Section {
+    /// The outline of the room, which the canvas edits.
+    #[default]
+    RoomShape,
+    /// The tiling of the floor, over an outline that is only shown.
+    Tiling,
+}
+
+/// Largest gap between the flooring and the edges that can be asked for, in
+/// millimeters.
+const MAX_DEFAULT_INSET: f64 = 100.0;
+
+/// A surface given in square millimeters, as square meters.
+fn square_meters(surface: f64) -> String {
+    format!("{:.2} m²", surface / 1e6)
+}
+
 #[derive(Default)]
 pub struct Workspace {
+    tab: Section,
     /// The plan as it is being edited, ahead of the history during a gesture.
     plan: FloorPlan,
     history: History<FloorPlan>,
@@ -34,6 +55,7 @@ impl Workspace {
             history.mark_saved();
         }
         Self {
+            tab: Section::default(),
             plan,
             history,
             canvas: Canvas::default(),
@@ -42,6 +64,16 @@ impl Workspace {
 
     pub fn plan(&self) -> &FloorPlan {
         &self.plan
+    }
+
+    /// The section unfolded in the side panel.
+    pub fn section(&self) -> Section {
+        self.tab
+    }
+
+    /// Unfold a section of the side panel.
+    pub fn open_section(&mut self, section: Section) {
+        self.tab = section;
     }
 
     pub fn zoom_to_fit(&mut self) {
@@ -68,6 +100,13 @@ impl Workspace {
         self.canvas.zoom_to_fit();
     }
 
+    /// Whether closing the plan would lose work: it differs from what was
+    /// saved, and for a plan never saved, something was done on it.
+    pub fn has_unsaved_work(&self) -> bool {
+        let never_saved_nor_edited = self.history.len() == 1 && !self.history.is_saved();
+        self.is_modified() && !never_saved_nor_edited
+    }
+
     pub fn can_undo(&self) -> bool {
         self.history.can_undo()
     }
@@ -91,6 +130,70 @@ impl Workspace {
         }
     }
 
+    /// Show the surfaces of the plan, then a section for each part of the
+    /// work: the one unfolded is the one the canvas is on.
+    pub fn side_panel(&mut self, ui: &mut egui::Ui) {
+        let flooring: f64 = self.plan.floor().iter().map(|region| region.area()).sum();
+        egui::Grid::new("surfaces").num_columns(2).show(ui, |ui| {
+            ui.label("Room");
+            ui.label(square_meters(self.plan.outline.area()));
+            ui.end_row();
+            ui.label("Flooring");
+            ui.label(square_meters(flooring));
+            ui.end_row();
+        });
+        ui.separator();
+
+        for (tab, title) in [
+            (Section::RoomShape, "Room shape"),
+            (Section::Tiling, "Tiling"),
+        ] {
+            let unfolded = self.tab == tab;
+            let header = egui::Button::new(egui::RichText::new(title).strong())
+                .selected(unfolded)
+                .frame_when_inactive(true);
+            if ui.add_sized([ui.available_width(), 0.0], header).clicked() {
+                self.tab = tab;
+            }
+            // Folds and unfolds over a few frames.
+            let id = ui.make_persistent_id(("section", title));
+            let mut folding = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                id,
+                unfolded,
+            );
+            folding.set_open(self.tab == tab);
+            folding.show_body_unindented(ui, |ui| {
+                ui.add_space(4.0);
+                self.section_ui(ui, tab);
+                ui.add_space(8.0);
+            });
+        }
+    }
+
+    /// What a section sets.
+    fn section_ui(&mut self, ui: &mut egui::Ui, tab: Section) {
+        match tab {
+            Section::RoomShape => {
+                ui.horizontal(|ui| {
+                    ui.label("Default gap")
+                        .on_hover_text("Left between the flooring and the edges without their own");
+                    // A value being typed is not one yet.
+                    let gap = egui::DragValue::new(&mut self.plan.default_inset)
+                        .range(0.0..=MAX_DEFAULT_INSET)
+                        .speed(0.1)
+                        .max_decimals(1)
+                        .suffix(" mm")
+                        .update_while_editing(false);
+                    ui.add(gap);
+                });
+            }
+            Section::Tiling => {
+                ui.weak("Nothing to set yet.");
+            }
+        }
+    }
+
     /// Show the canvas, and undo or redo on their shortcuts.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         // A gesture is not interrupted, and a text being typed has its own
@@ -108,7 +211,11 @@ impl Workspace {
             }
         }
 
-        self.canvas.ui(ui, &mut self.plan.outline);
+        let default_inset = self.plan.default_inset;
+        match self.tab {
+            Section::RoomShape => self.canvas.ui(ui, &mut self.plan.outline, default_inset),
+            Section::Tiling => self.canvas.show(ui, &self.plan.outline, default_inset),
+        }
 
         // A drag changes the plan on each frame but is undone as a whole: the
         // plan is recorded once the pointer is released.
@@ -267,6 +374,30 @@ mod tests {
 
         press_shortcut(&mut tested, UNDO);
         assert_eq!(plan(&tested), &FloorPlan::dummy());
+    }
+
+    #[test]
+    fn the_tiling_tab_shows_the_plan_without_editing_it() {
+        let mut tested = workspace();
+        tested.state_mut().workspace.tab = Section::Tiling;
+        tested.run();
+        drag_an_edge(&mut tested, 40.0);
+        lock_a_length(&mut tested, "2000");
+        assert_eq!(plan(&tested), &FloorPlan::dummy());
+        assert_eq!(steps(&tested), 0);
+        assert!(tested.query_by_label("Lock length").is_none());
+    }
+
+    #[test]
+    fn a_plan_has_unsaved_work_once_edited_and_until_saved() {
+        let mut tested = workspace();
+        assert!(!tested.state().workspace.has_unsaved_work());
+        drag_an_edge(&mut tested, 40.0);
+        assert!(tested.state().workspace.has_unsaved_work());
+        tested.state_mut().workspace.mark_saved();
+        assert!(!tested.state().workspace.has_unsaved_work());
+        press_shortcut(&mut tested, UNDO);
+        assert!(tested.state().workspace.has_unsaved_work());
     }
 
     #[test]

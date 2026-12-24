@@ -277,6 +277,11 @@ impl Outline {
         })
     }
 
+    /// Surface inside the outline, in square millimeters.
+    pub fn area(&self) -> f64 {
+        self.signed_area().abs()
+    }
+
     /// Area by the shoelace formula, whose sign gives the winding of the loop.
     pub(crate) fn signed_area(&self) -> f64 {
         let positions: Vec<Point> = self.corners.iter().map(|corner| corner.position).collect();
@@ -379,6 +384,14 @@ mod tests {
             }
             outline.corners.reverse();
         }
+    }
+
+    #[test]
+    fn the_area_does_not_depend_on_the_winding() {
+        let mut outline = l_shape();
+        assert_close(outline.area(), 4000.0 * 3000.0 - 1500.0 * 1000.0);
+        outline.corners.reverse();
+        assert_close(outline.area(), 4000.0 * 3000.0 - 1500.0 * 1000.0);
     }
 
     #[test]
