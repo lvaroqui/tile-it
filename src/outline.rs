@@ -28,6 +28,11 @@ pub struct Corner {
     /// The edge leaving this corner.
     #[serde(default)]
     pub edge: Edge,
+    /// Whether this corner is the anchor of the outline, see
+    /// [`Outline::anchor`]. Set it with [`Outline::set_anchor`], which keeps
+    /// it on a single corner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anchor: bool,
 }
 
 impl Corner {
@@ -37,6 +42,7 @@ impl Corner {
             position: Point::new(x, y),
             angle: None,
             edge: Edge::default(),
+            anchor: false,
         }
     }
 }
@@ -105,9 +111,35 @@ impl Outline {
             position,
             angle: None,
             edge: split.clone(),
+            anchor: false,
         };
         self.corners.insert(edge + 1, corner);
         edge + 1
+    }
+
+    /// The corner that stays in place when the outline is
+    /// [solved](Outline::solve), unless it is the one being moved: without it,
+    /// nothing holds the outline where it is, and moving a corner of a room
+    /// whose pins leave it no freedom would slide the whole room along.
+    ///
+    /// It is the first corner as long as none was [set](Outline::set_anchor),
+    /// or once the one set was removed.
+    pub fn anchor(&self) -> usize {
+        (self.corners.iter())
+            .position(|corner| corner.anchor)
+            .unwrap_or(0)
+    }
+
+    /// Make the corner at `index` the [anchor](Outline::anchor).
+    ///
+    /// # Panics
+    ///
+    /// If `index` is out of bounds.
+    pub fn set_anchor(&mut self, index: usize) {
+        for corner in &mut self.corners {
+            corner.anchor = false;
+        }
+        self.corners[index].anchor = true;
     }
 
     /// Whether [`Outline::remove_corner`] can remove a corner.
@@ -292,6 +324,31 @@ mod tests {
         for (index, angle) in angles.into_iter().enumerate() {
             assert_close(outline.corner_angle(index), angle);
         }
+    }
+
+    #[test]
+    fn the_anchor_is_the_first_corner_until_another_is_set() {
+        let mut outline = l_shape();
+        assert_eq!(outline.anchor(), 0);
+        outline.set_anchor(3);
+        outline.set_anchor(2);
+        assert_eq!(outline.anchor(), 2);
+        assert_eq!(
+            outline
+                .corners
+                .iter()
+                .filter(|corner| corner.anchor)
+                .count(),
+            1
+        );
+
+        // It follows its corner as others come and go before it.
+        outline.insert_corner(0, Point::new(2000.0, 0.0));
+        assert_eq!(outline.anchor(), 3);
+        outline.remove_corner(0);
+        assert_eq!(outline.anchor(), 2);
+        outline.remove_corner(2);
+        assert_eq!(outline.anchor(), 0);
     }
 
     #[test]

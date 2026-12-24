@@ -15,6 +15,9 @@ const CONFLICT_TOLERANCE: f64 = 1e-4;
 const MAX_ITERATIONS: usize = 100;
 const INITIAL_DAMPING: f64 = 1e-3;
 const DAMPING_RANGE: (f64, f64) = (1e-12, 1e12);
+/// What the solved positions are rounded to, in millimeters: well under what
+/// can be measured, well over the noise of the computation.
+const ROUNDING: f64 = 1e-6;
 /// How much a held corner moves compared to the others for a same effect.
 const HELD_WEIGHT: f64 = 0.05;
 /// How many times a failed solve is tried again from a shaken start.
@@ -214,7 +217,9 @@ impl System {
             .filter_map(|attempt| {
                 let shaken = start.map_with_location(|index, _, coordinate| {
                     let noise = ((index * attempt) as f64 * 12.9898).sin();
-                    coordinate + noise * SHAKE * self.angle_scale
+                    // What does not move is not shaken either.
+                    let moves = if weights[index] > 0.0 { 1.0 } else { 0.0 };
+                    coordinate + noise * SHAKE * self.angle_scale * moves
                 });
                 self.descend(shaken, weights).ok()
             })
@@ -355,7 +360,10 @@ impl Outline {
     /// Move the corners so that every pin holds, as little as possible.
     ///
     /// The corners at `held`, typically the ones being dragged, stay in place
-    /// as much as the pins allow, the others moving in their stead.
+    /// as much as the pins allow, the others moving in their stead. The
+    /// [anchor](Outline::anchor) does not move at all, unless it is held: a
+    /// held corner that the pins do not let go where it was put comes back,
+    /// instead of taking the whole outline along.
     ///
     /// On a [`Conflict`], the outline is left as it is.
     pub fn solve(&mut self, held: &[usize]) -> Result<(), Conflict> {
@@ -366,6 +374,9 @@ impl Outline {
 
         let coordinates = coordinates(self);
         let mut weights = DVector::from_element(coordinates.len(), 1.0);
+        let anchor = self.anchor();
+        weights[2 * anchor] = 0.0;
+        weights[2 * anchor + 1] = 0.0;
         for &held in held.iter().filter(|&&held| held < self.corners.len()) {
             weights[2 * held] = HELD_WEIGHT;
             weights[2 * held + 1] = HELD_WEIGHT;
@@ -373,7 +384,11 @@ impl Outline {
 
         let coordinates = system.solve(coordinates, &weights)?;
         for (index, corner) in self.corners.iter_mut().enumerate() {
-            corner.position = point(&coordinates, index);
+            // Without the noise of the computation, corners coming back to
+            // where they were are exactly there, and the outline is the same.
+            let solved = point(&coordinates, index);
+            let rounded = |coordinate: f64| (coordinate / ROUNDING).round() * ROUNDING;
+            corner.position = Point::new(rounded(solved.x), rounded(solved.y));
         }
         Ok(())
     }
@@ -553,6 +568,7 @@ mod tests {
     #[test]
     fn a_pinned_length_is_reached() {
         let mut outline = rectangle();
+        outline.set_anchor(3);
         outline.corners[0].edge.length = Some(3500.0);
         assert_eq!(outline.solve(&[]), Ok(()));
         assert_pins_hold(&outline);
@@ -560,6 +576,56 @@ mod tests {
         assert_close(outline.corners[0].position.x, 250.0);
         assert_close(outline.corners[1].position.x, 3750.0);
         assert_eq!(outline.corners[2], rectangle().corners[2]);
+    }
+
+    #[test]
+    fn the_anchor_does_not_move() {
+        let mut outline = rectangle();
+        outline.corners[0].edge.length = Some(3500.0);
+        assert_eq!(outline.solve(&[]), Ok(()));
+        assert_pins_hold(&outline);
+        // The other end of the edge takes the whole move.
+        assert_eq!(outline.corners[0].position, Point::new(0.0, 0.0));
+        assert_close(outline.corners[1].position.x, 3500.0);
+    }
+
+    /// A rectangle that its pins leave no freedom but to be somewhere else.
+    fn rigid_rectangle() -> Outline {
+        let mut outline = rectangle();
+        for (index, corner) in outline.corners.iter_mut().enumerate() {
+            corner.edge.length = Some([4000.0, 3000.0][index % 2]);
+            corner.edge.orientation =
+                Some([Orientation::Horizontal, Orientation::Vertical][index % 2]);
+        }
+        outline
+    }
+
+    #[test]
+    fn a_held_corner_does_not_take_a_rigid_outline_along() {
+        let mut outline = rigid_rectangle();
+        outline.corners[2].position = Point::new(4300.0, 3400.0);
+        assert_eq!(outline.solve(&[2]), Ok(()));
+        for (corner, start) in outline.corners.iter().zip(rectangle().corners) {
+            assert!(
+                corner.position.distance(start.position) < 1e-3,
+                "{corner:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_anchor_takes_a_rigid_outline_along() {
+        let mut outline = rigid_rectangle();
+        outline.corners[0].position = Point::new(300.0, 400.0);
+        assert_eq!(outline.solve(&[0]), Ok(()));
+        assert_pins_hold(&outline);
+        // All but where it was put: the held corner shares a little of the
+        // move with the others.
+        let anchor = outline.corners[0].position;
+        assert!(
+            anchor.distance(Point::new(300.0, 400.0)) < 30.0,
+            "{anchor:?}"
+        );
     }
 
     #[test]
@@ -599,6 +665,7 @@ mod tests {
     #[test]
     fn the_other_corners_follow_a_held_one() {
         let mut outline = FloorPlan::dummy().outline;
+        outline.set_anchor(4);
         outline.corners[1].position = Point::new(4300.0, 400.0);
         assert_eq!(outline.solve(&[1]), Ok(()));
         assert_pins_hold(&outline);

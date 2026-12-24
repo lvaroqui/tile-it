@@ -464,13 +464,22 @@ impl Canvas {
             }
         }
 
+        let anchor = outline.anchor();
         for (index, &corner) in on_screen.iter().enumerate() {
-            if active_corner == Some(index) {
-                painter.circle_filled(corner, CORNER_RADIUS + 2.0, HIGHLIGHT);
+            let (radius, color) = if active_corner == Some(index) {
+                (CORNER_RADIUS + 2.0, HIGHLIGHT)
             } else if conflict.is_some_and(|conflict| conflict.has(Pin::Angle(index))) {
-                painter.circle_filled(corner, CORNER_RADIUS + 2.0, CONFLICT);
+                (CORNER_RADIUS + 2.0, CONFLICT)
             } else {
-                painter.circle_filled(corner, CORNER_RADIUS, OUTLINE);
+                (CORNER_RADIUS, OUTLINE)
+            };
+            if index == anchor {
+                // The anchor is a square, as something that stays put.
+                let square =
+                    egui::Rect::from_center_size(corner, egui::Vec2::splat(2.0 * radius + 3.0));
+                painter.rect_filled(square, 1.0, color);
+            } else {
+                painter.circle_filled(corner, radius, color);
             }
         }
         if let Some(preview) = insertion_preview {
@@ -751,6 +760,8 @@ impl Canvas {
         let mut active_corner = None;
         let mut removed_corner = None;
         let mut edited_corner = None;
+        let mut anchored_corner = None;
+        let anchor = outline.anchor();
         let can_remove = outline.can_remove_corner();
         let angles: Vec<f64> = (0..outline.corners.len())
             .map(|index| outline.corner_angle(index))
@@ -763,6 +774,10 @@ impl Canvas {
             let response = ui
                 .interact(grab_area, id, egui::Sense::click_and_drag())
                 .on_hover_text(lock_status(corner.angle, angles[index], degrees));
+            let response = match index == anchor {
+                true => response.on_hover_text("Anchor: the rest of the room moves around it"),
+                false => response,
+            };
             let mut unlocked = false;
             response.context_menu(|ui| {
                 if edit_button(ui, "Lock angle…") {
@@ -772,6 +787,11 @@ impl Canvas {
                     unlocked = true;
                 }
                 ui.separator();
+                // The anchor is moved to another corner, never taken away.
+                let anchor_here = egui::Button::new("Anchor here");
+                if ui.add_enabled(index != anchor, anchor_here).clicked() {
+                    anchored_corner = Some(index);
+                }
                 let delete = ui.add_enabled(can_remove, egui::Button::new("Delete corner"));
                 if delete.clicked() {
                     removed_corner = Some(index);
@@ -808,6 +828,9 @@ impl Canvas {
         }
         if let Some(index) = edited_corner {
             self.edit(outline, Pin::Angle(index));
+        }
+        if let Some(index) = anchored_corner {
+            outline.set_anchor(index);
         }
         active_corner
     }
@@ -1387,6 +1410,61 @@ mod tests {
         right_click(&mut tested, at);
         choose(&mut tested, "Unlock angle");
         assert_eq!(outline(&tested).corners[3].angle, None);
+    }
+
+    #[test]
+    fn the_menu_of_a_corner_makes_it_the_anchor() {
+        let mut tested = canvas();
+        assert_eq!(outline(&tested).anchor(), 0);
+        let at = corner(&tested, 4);
+        right_click(&mut tested, at);
+        choose(&mut tested, "Anchor here");
+        assert_eq!(outline(&tested).anchor(), 4);
+    }
+
+    #[test]
+    fn a_room_that_cannot_change_stays_where_it_is() {
+        let mut tested = canvas();
+        // Every wall of the room gets its length and its orientation.
+        let state = tested.state_mut();
+        for index in 0..state.outline.corners.len() {
+            let length = state.outline.edge_length(index);
+            let orientation = match index % 2 {
+                0 => Orientation::Horizontal,
+                _ => Orientation::Vertical,
+            };
+            let edge = &mut state.outline.corners[index].edge;
+            (edge.length, edge.orientation) = (Some(length), Some(orientation));
+        }
+        tested.run();
+        let before = outline(&tested).clone();
+
+        let from = on_edge(&tested, 2);
+        drag(&mut tested, from, from + egui::vec2(60.0, 0.0));
+        let from = corner(&tested, 3);
+        drag(&mut tested, from, from + egui::vec2(30.0, 40.0));
+        for (corner, before) in outline(&tested).corners.iter().zip(&before.corners) {
+            assert!(
+                corner.position.distance(before.position) < 0.5,
+                "{corner:?}"
+            );
+        }
+
+        // To the last digit: nothing happened, and nothing is to undo.
+        assert_eq!(outline(&tested), &before);
+
+        // The anchor is what takes it somewhere else.
+        let from = corner(&tested, 0);
+        drag(&mut tested, from, from + egui::vec2(30.0, 40.0));
+        let moved = outline(&tested);
+        let by = moved.corners[0].position - before.corners[0].position;
+        assert!(by.length() > 10.0);
+        for (corner, before) in moved.corners.iter().zip(&before.corners) {
+            assert!(
+                corner.position.distance(before.position + by) < 0.5,
+                "{corner:?}"
+            );
+        }
     }
 
     #[test]
