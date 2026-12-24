@@ -7,7 +7,7 @@ use i_overlay::float::single::SingleFloatOverlay;
 use i_triangle::float::triangulatable::Triangulatable;
 
 use crate::Outline;
-use crate::geometry::{Point, Vector, intersection, signed_area};
+use crate::geometry::{Point, Vector, crosses_box, encloses, intersection, signed_area};
 
 /// A piece of floor in one part.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +25,72 @@ impl Region {
             .map(|hole| signed_area(hole).abs())
             .sum();
         signed_area(&self.boundary).abs() - holes
+    }
+
+    /// The segments of its contours.
+    fn sides(&self) -> impl Iterator<Item = ([f64; 2], [f64; 2])> {
+        (std::iter::once(&self.boundary).chain(&self.holes)).flat_map(|contour| {
+            let point = |point: &Point| [point.x, point.y];
+            let ends = contour.iter().cycle().skip(1);
+            contour.iter().map(point).zip(ends.map(point))
+        })
+    }
+
+    pub fn contains(&self, point: Point) -> bool {
+        encloses(self.sides(), point)
+    }
+
+    /// The center of a place inside the region for a box of a given size,
+    /// turned clockwise on screen by an angle in degrees. It is as close to the
+    /// middle as it is simple to find, and `None` when there may be none.
+    pub fn place_for(&self, width: f64, height: f64, angle: f64) -> Option<Point> {
+        if self.area() < width * height {
+            return None;
+        }
+        // In the frame of the box, which it is straight in.
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let to_box = |points: &Vec<Point>| -> Vec<Point> {
+            (points.iter())
+                .map(|p| Point::new(p.x * cos + p.y * sin, p.y * cos - p.x * sin))
+                .collect()
+        };
+        let turned = Self {
+            boundary: to_box(&self.boundary),
+            holes: self.holes.iter().map(to_box).collect(),
+        };
+        let center = turned.place_for_straight(width, height)?;
+        Some(Point::new(
+            center.x * cos - center.y * sin,
+            center.x * sin + center.y * cos,
+        ))
+    }
+
+    fn place_for_straight(&self, width: f64, height: f64) -> Option<Point> {
+        let mut parts: Vec<(f64, Point)> = (self.triangles().iter())
+            .map(|triangle| {
+                let sum = |of: fn(&Point) -> f64| triangle.iter().map(of).sum::<f64>();
+                let center = Point::new(sum(|p| p.x) / 3.0, sum(|p| p.y) / 3.0);
+                (signed_area(triangle).abs(), center)
+            })
+            .collect();
+        parts.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let total: f64 = parts.iter().map(|(area, _)| area).sum();
+        let mean = |of: fn(&Point) -> f64| {
+            (parts.iter())
+                .map(|(area, center)| area * of(center))
+                .sum::<f64>()
+                / total
+        };
+        // The middle may be out of a region that is not convex.
+        let middle = Point::new(mean(|p| p.x), mean(|p| p.y));
+        std::iter::once(middle)
+            .chain(parts.iter().map(|&(_, center)| center))
+            .find(|&center| {
+                let min = [center.x - width / 2.0, center.y - height / 2.0];
+                let max = [center.x + width / 2.0, center.y + height / 2.0];
+                self.contains(center)
+                    && !(self.sides()).any(|(start, end)| crosses_box(start, end, min, max))
+            })
     }
 
     /// The region cut in triangles, to draw it: it is not convex in general.
@@ -429,6 +495,34 @@ mod tests {
                 .sum();
             assert_close(covered, region.area());
         }
+    }
+
+    #[test]
+    fn a_place_in_a_region_is_whole_inside_it() {
+        let region = |points: &[(f64, f64)]| Region {
+            boundary: points.iter().map(|&(x, y)| Point::new(x, y)).collect(),
+            holes: Vec::new(),
+        };
+        let square = region(&SQUARE);
+        let middle = square.place_for(900.0, 900.0, 0.0).unwrap();
+        assert!(middle.distance(Point::new(500.0, 500.0)) < 1e-6);
+        assert_eq!(square.place_for(1100.0, 10.0, 0.0), None);
+        // It fits along the diagonal.
+        let middle = square.place_for(1100.0, 10.0, 45.0).unwrap();
+        assert!(middle.distance(Point::new(500.0, 500.0)) < 1e-6);
+
+        // The middle of this one is out of it.
+        let corner = region(&[
+            (0.0, 0.0),
+            (1000.0, 0.0),
+            (1000.0, 100.0),
+            (100.0, 100.0),
+            (100.0, 1000.0),
+            (0.0, 1000.0),
+        ]);
+        assert!(!corner.contains(Point::new(275.0, 275.0)));
+        assert!(corner.contains(corner.place_for(20.0, 20.0, 0.0).unwrap()));
+        assert_eq!(corner.place_for(150.0, 150.0, 0.0), None);
     }
 
     #[test]

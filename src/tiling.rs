@@ -7,7 +7,7 @@ use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::float::single::SingleFloatOverlay;
 use serde::{Deserialize, Serialize};
 
-use crate::geometry::{Point, Vector, signed_area};
+use crate::geometry::{Point, Vector, crosses_box, encloses, signed_area};
 use crate::{FloorPlan, Region, Rotation};
 
 /// How the floor is tiled.
@@ -142,6 +142,28 @@ pub struct Layout {
     /// No piece is turned, which would put the clips of its sides the wrong way
     /// around. A better choice of the pieces to cut together may exist.
     pub needed: usize,
+    /// The tiles that several pieces are cut out of, in the order of their
+    /// first pieces.
+    pub shared: Vec<SharedTile>,
+}
+
+/// A tile that several pieces are cut out of.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedTile {
+    /// In the order they are laid: along each row, one row after another.
+    pub pieces: Vec<SharedPiece>,
+}
+
+/// A piece cut out of the same tile as others.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedPiece {
+    /// Index in [`Layout::tiles`] of where it is laid.
+    pub tile: usize,
+    /// Index in [`LaidTile::pieces`].
+    pub piece: usize,
+    /// Where to cut it, on a tile seen from above with its length going right
+    /// from the origin, and its width down.
+    pub in_tile: Region,
 }
 
 impl Layout {
@@ -151,6 +173,21 @@ impl Layout {
 
     pub fn cut_count(&self) -> usize {
         self.tiles.len() - self.whole_count()
+    }
+
+    /// Where a piece is on the floor.
+    pub fn region(&self, piece: &SharedPiece) -> &Region {
+        &self.tiles[piece.tile].pieces[piece.piece]
+    }
+
+    /// The piece at a point of the floor, if others are cut out of the same
+    /// tile: the index of this tile in [`Layout::shared`], and the one of the
+    /// piece in it.
+    pub fn shared_at(&self, point: Point) -> Option<(usize, usize)> {
+        (self.shared.iter().enumerate()).find_map(|(index, shared)| {
+            let at_point = |piece: &SharedPiece| self.region(piece).contains(point);
+            Some((index, shared.pieces.iter().position(at_point)?))
+        })
     }
 }
 
@@ -177,6 +214,8 @@ struct Frame {
     origin: Point,
     along: Vector,
     across: Vector,
+    /// Whether each axis is the opposite of the one given by the angle.
+    flipped: [bool; 2],
 }
 
 impl Frame {
@@ -185,17 +224,24 @@ impl Frame {
         let along = Vector::new(cos, sin);
         // An axis across the inward direction goes toward the inside no more
         // than its opposite: which one is taken follows the room as it turns.
-        let toward_inside = |axis: Vector| {
+        let toward_outside = |axis: Vector| {
             let side = match axis.dot(inward) {
                 dot if dot.abs() > ACROSS_SINE => dot,
                 _ => axis.dot(inward.perpendicular()),
             };
-            if side < 0.0 { -axis } else { axis }
+            side < 0.0
+        };
+        let axes = [along, along.perpendicular()];
+        let flipped = axes.map(toward_outside);
+        let toward_inside = |axis: usize| match flipped[axis] {
+            true => -axes[axis],
+            false => axes[axis],
         };
         Self {
             origin,
-            along: toward_inside(along),
-            across: toward_inside(along.perpendicular()),
+            along: toward_inside(0),
+            across: toward_inside(1),
+            flipped,
         }
     }
 
@@ -256,16 +302,6 @@ impl RowFloor {
         })
     }
 
-    fn contains(&self, point: Point) -> bool {
-        // A ray from the point to the right leaves the floor one time more
-        // than it enters it.
-        let crossed = self.edges().filter(|&([ax, ay], [bx, by])| {
-            (ay > point.y) != (by > point.y)
-                && point.x < ax + (point.y - ay) / (by - ay) * (bx - ax)
-        });
-        crossed.count() % 2 == 1
-    }
-
     /// Cut a tile to the floor. `None` when it is out of it.
     fn cut(&self, at: Point, tile: Tile, frame: &Frame) -> Option<LaidTile> {
         let end = Point::new(at.x + tile.length, at.y + tile.width);
@@ -282,10 +318,10 @@ impl RowFloor {
         let margin = NEGLIGIBLE_OVERLAP;
         let inner_min = [at.x + margin, at.y + margin];
         let inner_max = [end.x - margin, end.y - margin];
-        if !(self.edges()).any(|(start, end)| crosses(start, end, inner_min, inner_max)) {
+        if !(self.edges()).any(|(start, end)| crosses_box(start, end, inner_min, inner_max)) {
             // All of the tile is on the same side of the edges of the floor.
             let center = Point::new((at.x + end.x) / 2.0, (at.y + end.y) / 2.0);
-            return self.contains(center).then(whole);
+            return encloses(self.edges(), center).then(whole);
         }
 
         let inside =
@@ -316,6 +352,8 @@ impl RowFloor {
 
 /// A piece to cut out of a tile.
 struct Piece {
+    /// Index of the tile it is laid as, and its index in the pieces of it.
+    laid: (usize, usize),
     /// Its contours in the frame of the rows, from the corner of the tile.
     ///
     /// As a piece is not turned, and its sides that are not cut have to be
@@ -328,7 +366,7 @@ struct Piece {
 }
 
 impl Piece {
-    fn new(region: &Region, at: Point, frame: &Frame) -> Self {
+    fn new(region: &Region, laid: (usize, usize), at: Point, frame: &Frame) -> Self {
         let (mut min, mut max) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         let mut to_tile = |&point: &Point| {
             let from_corner = frame.to_rows(point) - at;
@@ -343,10 +381,34 @@ impl Piece {
             .map(|contour| contour.iter().map(&mut to_tile).collect())
             .collect();
         Self {
+            laid,
             contours,
             min,
             max,
             area: region.area(),
+        }
+    }
+
+    fn into_shared(self, tile: Tile, frame: &Frame) -> SharedPiece {
+        let (laid, piece) = self.laid;
+        let [flip_x, flip_y] = frame.flipped;
+        // The frame of the rows may be mirrored, which a tile seen from above
+        // is not.
+        let point = |[x, y]: [f64; 2]| {
+            Point::new(
+                if flip_x { tile.length - x } else { x },
+                if flip_y { tile.width - y } else { y },
+            )
+        };
+        let mut contours = (self.contours.into_iter())
+            .map(|contour| contour.into_iter().map(point).collect::<Vec<_>>());
+        SharedPiece {
+            tile: laid,
+            piece,
+            in_tile: Region {
+                boundary: contours.next().unwrap_or_default(),
+                holes: contours.collect(),
+            },
         }
     }
 
@@ -409,18 +471,18 @@ fn distance_to_segment(point: Point, start: Point, end: Point) -> f64 {
     point.distance(start + along * ratio)
 }
 
-/// How many tiles to cut to get all the pieces, with a saw of a given width.
+/// The pieces to cut out of each tile, with a saw of a given width.
 ///
 /// Each piece, from the largest one, is cut out of the first tile that still
 /// has the part it needs.
-fn tiles_to_cut(mut pieces: Vec<Piece>, tile: Tile, saw: f64) -> usize {
-    struct CutTile<'a> {
+fn cut_together(mut pieces: Vec<Piece>, tile: Tile, saw: f64) -> Vec<Vec<Piece>> {
+    struct CutTile {
         left: f64,
-        pieces: Vec<&'a Piece>,
+        pieces: Vec<Piece>,
     }
     pieces.sort_by(|a, b| b.area.total_cmp(&a.area));
     let mut cut_tiles: Vec<CutTile> = Vec::new();
-    for piece in &pieces {
+    for piece in pieces {
         let from = cut_tiles.iter_mut().find(|cut| {
             piece.area <= cut.left + NEGLIGIBLE_AREA
                 && cut.pieces.iter().all(|other| piece.fits_with(other, saw))
@@ -436,26 +498,7 @@ fn tiles_to_cut(mut pieces: Vec<Piece>, tile: Tile, saw: f64) -> usize {
             }),
         }
     }
-    cut_tiles.len()
-}
-
-/// Whether a segment goes through the inside of the box from `min` to `max`.
-fn crosses(start: [f64; 2], end: [f64; 2], min: [f64; 2], max: [f64; 2]) -> bool {
-    // The part of the segment inside the box, as ratios of its length.
-    let (mut enter, mut exit) = (0.0_f64, 1.0_f64);
-    for axis in 0..2 {
-        let (from, length) = (start[axis], end[axis] - start[axis]);
-        if length == 0.0 {
-            if from <= min[axis] || from >= max[axis] {
-                return false;
-            }
-            continue;
-        }
-        let (a, b) = ((min[axis] - from) / length, (max[axis] - from) / length);
-        enter = enter.max(a.min(b));
-        exit = exit.min(a.max(b));
-    }
-    enter < exit
+    cut_tiles.into_iter().map(|cut| cut.pieces).collect()
 }
 
 impl FloorPlan {
@@ -493,17 +536,35 @@ impl FloorPlan {
                 continue;
             };
             if laid.is_cut {
-                let pieces = laid.pieces.iter();
-                cut_pieces.extend(pieces.map(|piece| Piece::new(piece, at, &frame)));
+                let pieces = laid.pieces.iter().enumerate();
+                cut_pieces.extend(
+                    pieces
+                        .map(|(index, piece)| Piece::new(piece, (tiles.len(), index), at, &frame)),
+                );
             } else {
                 whole_count += 1;
             }
             tiles.push(laid);
         }
+        let mut cut_tiles = cut_together(cut_pieces, tile, saw);
+        let needed = whole_count + cut_tiles.len();
+        cut_tiles.retain(|pieces| pieces.len() > 1);
+        for pieces in &mut cut_tiles {
+            pieces.sort_by_key(|piece| piece.laid);
+        }
+        cut_tiles.sort_by_key(|pieces| pieces[0].laid);
+        let shared = (cut_tiles.into_iter())
+            .map(|pieces| SharedTile {
+                pieces: (pieces.into_iter())
+                    .map(|piece| piece.into_shared(tile, &frame))
+                    .collect(),
+            })
+            .collect();
         Layout {
             start: Some(start),
             tiles,
-            needed: whole_count + tiles_to_cut(cut_pieces, tile, saw),
+            needed,
+            shared,
         }
     }
 }
@@ -653,6 +714,48 @@ mod tests {
         // The start and the end of the rows are longer than a tile together.
         plan.tiling.tile.length = 900.0;
         assert_eq!((counts(&plan), plan.layout().needed), ((2, 6), 6));
+    }
+
+    #[test]
+    fn shared_tiles_tell_where_to_cut_their_pieces() {
+        // From the top right corner, rows go left: the ends of the rows are the
+        // right parts of the tiles, and their starts the left ones.
+        let mut plan = plan(&SQUARE, 400.0, 250.0);
+        plan.tiling.pattern = offset(40.0);
+        plan.outline.set_anchor(1);
+        let layout = plan.layout();
+        assert!(!layout.shared.is_empty());
+        for (index, shared) in layout.shared.iter().enumerate() {
+            assert!(shared.pieces.len() > 1);
+            for (position, piece) in shared.pieces.iter().enumerate() {
+                let on_floor = layout.region(piece);
+                assert!((on_floor.area() - piece.in_tile.area()).abs() < 1e-3);
+                let middle = |region: &Region| region.place_for(1.0, 1.0, 0.0).unwrap();
+                assert_eq!(layout.shared_at(middle(on_floor)), Some((index, position)));
+                let x = middle(&piece.in_tile).x;
+                match middle(on_floor).x < 500.0 {
+                    true => assert!(x > 200.0, "{piece:?}"),
+                    false => assert!(x < 200.0, "{piece:?}"),
+                }
+            }
+        }
+        // A whole tile shares nothing.
+        assert_eq!(layout.shared_at(Point::new(800.0, 100.0)), None);
+    }
+
+    #[test]
+    fn shared_tiles_are_numbered_as_they_are_laid() {
+        let mut plan = FloorPlan::from_json(include_str!("../examples/kitchen.json")).unwrap();
+        plan.tiling = Tiling::default();
+        plan.tiling.pattern = offset(30.0);
+        let layout = plan.layout();
+        let laid = |piece: &SharedPiece| (piece.tile, piece.piece);
+        assert!((layout.shared.iter()).all(|shared| shared.pieces.is_sorted_by_key(laid)));
+        assert!((layout.shared.iter()).is_sorted_by_key(|shared| laid(&shared.pieces[0])));
+        // Every piece but one of each shared tile is a tile saved.
+        let pieces: usize = layout.tiles.iter().map(|tile| tile.pieces.len()).sum();
+        let saved: usize = layout.shared.iter().map(|s| s.pieces.len() - 1).sum();
+        assert_eq!(layout.needed, pieces - saved);
     }
 
     #[test]

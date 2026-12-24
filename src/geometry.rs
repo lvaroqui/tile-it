@@ -149,6 +149,35 @@ pub fn intersection(
     Some(a + a_unit * ((b - a).cross(b_unit) / turn))
 }
 
+/// Whether a point is inside the loops made by some segments.
+pub fn encloses(sides: impl Iterator<Item = ([f64; 2], [f64; 2])>, point: Point) -> bool {
+    // A ray from a point inside, to the right, leaves the loops one time more
+    // than it enters them.
+    let crossed = sides.filter(|&([ax, ay], [bx, by])| {
+        (ay > point.y) != (by > point.y) && point.x < ax + (point.y - ay) / (by - ay) * (bx - ax)
+    });
+    crossed.count() % 2 == 1
+}
+
+/// Whether a segment goes through the inside of the box from `min` to `max`.
+pub fn crosses_box(start: [f64; 2], end: [f64; 2], min: [f64; 2], max: [f64; 2]) -> bool {
+    // The part of the segment inside the box, as ratios of its length.
+    let (mut enter, mut exit) = (0.0_f64, 1.0_f64);
+    for axis in 0..2 {
+        let (from, length) = (start[axis], end[axis] - start[axis]);
+        if length == 0.0 {
+            if from <= min[axis] || from >= max[axis] {
+                return false;
+            }
+            continue;
+        }
+        let (a, b) = ((min[axis] - from) / length, (max[axis] - from) / length);
+        enter = enter.max(a.min(b));
+        exit = exit.min(a.max(b));
+    }
+    enter < exit
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

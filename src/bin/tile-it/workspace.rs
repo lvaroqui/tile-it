@@ -531,8 +531,33 @@ mod tests {
         };
         harness(state, |ui, state| {
             egui::Panel::left("side_panel").show(ui, |ui| state.workspace.side_panel(ui));
-            egui::CentralPanel::no_frame().show(ui, |ui| state.workspace.ui(ui));
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                state.rect = ui.available_rect_before_wrap();
+                state.workspace.ui(ui);
+            });
         })
+    }
+
+    #[test]
+    fn pointing_at_a_reused_cut_tells_what_shares_its_tile() {
+        let mut tested = tiling_tab();
+        choose_pattern(&mut tested, "Offset");
+        let state = tested.state_mut();
+        let layout = state.workspace.layout.of(&state.workspace.plan);
+        let at = |region: &tile_it::Region| {
+            let middle = region.place_for(1.0, 1.0, 0.0).unwrap();
+            (state.workspace.canvas).point_on_screen(middle, state.rect)
+        };
+        let shared = at(layout.region(&layout.shared[0].pieces[1]));
+        let whole = layout.tiles.iter().find(|tile| !tile.is_cut).unwrap();
+        let whole = at(&whole.pieces[0]);
+
+        for (pos, shown) in [(shared, true), (whole, false)] {
+            tested.event(egui::Event::PointerMoved(pos));
+            tested.run_steps(60);
+            let tooltip = tested.query_by_label_contains("same tile: 1a, 1b");
+            assert_eq!(tooltip.is_some(), shown);
+        }
     }
 
     fn choose_pattern(tested: &mut Tested, name: &str) {

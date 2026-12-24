@@ -1,7 +1,9 @@
 //! The canvas the outline of the room is drawn and edited on.
 
 use eframe::egui;
-use tile_it::{Edge, FloorPlan, Layout, Orientation, Outline, Pin, Point, Region, Vector};
+use tile_it::{
+    Edge, FloorPlan, Layout, Orientation, Outline, Pin, Point, Region, SharedTile, Tile, Vector,
+};
 
 /// Space kept free around the outline when fitting it to the canvas.
 const MARGIN: f32 = 48.0;
@@ -39,6 +41,10 @@ const FLOOR_DASHES: (f32, f32) = (6.0, 4.0);
 const WHOLE_TILE: egui::Color32 = egui::Color32::from_rgb(104, 94, 80);
 const CUT_TILE: egui::Color32 = egui::Color32::from_rgb(72, 68, 63);
 const TILE_BORDER: egui::Color32 = egui::Color32::from_gray(28);
+/// Tint of the pieces cut out of the same tile as the one under the pointer.
+const SAME_TILE: egui::Color32 = egui::Color32::from_rgba_premultiplied(32, 60, 90, 90);
+/// Largest size of the drawing of a tile and of where to cut it.
+const CUT_DRAWING_SIZE: egui::Vec2 = egui::vec2(280.0, 200.0);
 const LABEL: egui::Color32 = egui::Color32::from_gray(170);
 /// Color of the pins that hold.
 const PIN: egui::Color32 = egui::Color32::from_gray(240);
@@ -406,6 +412,14 @@ impl Canvas {
         grid(&painter, view, canvas);
         floor(&painter, view, canvas, outline, plan.default_inset);
         tiles(&painter, view, canvas, layout);
+        let pointed = (response.hover_pos())
+            .filter(|_| !response.dragged())
+            .and_then(|pointer| layout.shared_at(view.to_floor(pointer, canvas)));
+        if let Some((shared, _)) = pointed {
+            for piece in &layout.shared[shared].pieces {
+                highlight(&painter, view, canvas, layout.region(piece), HIGHLIGHT);
+            }
+        }
         let on_screen: Vec<egui::Pos2> = (outline.corners.iter())
             .map(|corner| view.to_screen(corner.position, canvas))
             .collect();
@@ -422,6 +436,22 @@ impl Canvas {
                 egui::Vec2::splat(2.0 * CORNER_RADIUS + 3.0),
             );
             painter.rect_filled(marker, 1.0, HIGHLIGHT);
+        }
+        // Along the rows, but never upside down.
+        let angle = match plan.tiling.angle {
+            angle if angle > 90.0 => angle - 180.0,
+            angle => angle,
+        };
+        for (index, shared) in layout.shared.iter().enumerate() {
+            for (position, piece) in shared.pieces.iter().enumerate() {
+                let name = piece_name(index, position);
+                name_piece(&painter, view, canvas, layout.region(piece), angle, name);
+            }
+        }
+        if let Some((shared, piece)) = pointed {
+            response.on_hover_ui_at_pointer(|ui| {
+                cut_drawing(ui, plan.tiling.tile, shared, &layout.shared[shared], piece);
+            });
         }
     }
 
@@ -1180,6 +1210,119 @@ fn tiles(painter: &egui::Painter, view: View, canvas: egui::Rect, layout: &Layou
     painter.extend(borders);
 }
 
+/// Tint a piece of a tile, with a border.
+fn highlight(
+    painter: &egui::Painter,
+    view: View,
+    canvas: egui::Rect,
+    region: &Region,
+    border: egui::Color32,
+) {
+    let mut mesh = egui::Mesh::default();
+    fill(&mut mesh, view, canvas, region, SAME_TILE);
+    painter.add(mesh);
+    for contour in std::iter::once(&region.boundary).chain(&region.holes) {
+        let ends = contour.iter().cycle().skip(1);
+        for (&start, &end) in contour.iter().zip(ends) {
+            let ends = [start, end].map(|point| view.to_screen(point, canvas));
+            painter.line_segment(ends, (2.0, border));
+        }
+    }
+}
+
+/// The name of a piece cut out of the same tile as others: the number of the
+/// tile, then a letter for the piece.
+fn piece_name(shared: usize, piece: usize) -> String {
+    // After z comes aa, as for the columns of a spreadsheet.
+    let mut letters = Vec::new();
+    let mut left = piece + 1;
+    while left > 0 {
+        left -= 1;
+        letters.push(char::from(b'a' + (left % 26) as u8));
+        left /= 26;
+    }
+    let letters: String = letters.iter().rev().collect();
+    format!("{}{letters}", shared + 1)
+}
+
+/// Write the name of a piece in it, turned by an angle in degrees, if it has
+/// room for it.
+fn name_piece(
+    painter: &egui::Painter,
+    view: View,
+    canvas: egui::Rect,
+    region: &Region,
+    angle: f64,
+    name: String,
+) {
+    let font = egui::FontId::proportional(LABEL_FONT_SIZE);
+    let galley = painter.layout_no_wrap(name, font, PIN);
+    let size = galley.size() + egui::Vec2::splat(2.0);
+    let on_floor = |length: f32| f64::from(length) / view.scale;
+    if let Some(center) = region.place_for(on_floor(size.x), on_floor(size.y), angle) {
+        let angle = angle.to_radians() as f32;
+        // A text turns around its corner.
+        let to_corner = egui::emath::Rot2::from_angle(angle) * (galley.size() / 2.0);
+        let corner = view.to_screen(center, canvas) - to_corner;
+        painter.add(egui::epaint::TextShape::new(corner, galley, PIN).with_angle(angle));
+    }
+}
+
+/// Show where to cut the pieces of a tile, `pointed` being the one under the
+/// pointer.
+fn cut_drawing(ui: &mut egui::Ui, tile: Tile, index: usize, shared: &SharedTile, pointed: usize) {
+    let names: Vec<String> = (0..shared.pieces.len())
+        .map(|piece| piece_name(index, piece))
+        .collect();
+    ui.label(format!("Cut out of the same tile: {}", names.join(", ")));
+
+    let scale = (f64::from(CUT_DRAWING_SIZE.x) / tile.length)
+        .min(f64::from(CUT_DRAWING_SIZE.y) / tile.width);
+    let size = egui::vec2((tile.length * scale) as f32, (tile.width * scale) as f32);
+    // Room for the borders.
+    let (rect, _) = ui.allocate_exact_size(size + egui::Vec2::splat(4.0), egui::Sense::hover());
+    let view = View {
+        center: Point::new(tile.length / 2.0, tile.width / 2.0),
+        scale,
+    };
+    let painter = ui.painter_at(rect);
+    let whole = egui::Rect::from_center_size(rect.center(), size);
+    painter.rect_filled(whole, 0.0, BACKGROUND);
+    let around = [
+        whole.left_top(),
+        whole.right_top(),
+        whole.right_bottom(),
+        whole.left_bottom(),
+        whole.left_top(),
+    ];
+    let (dash, gap) = FLOOR_DASHES;
+    painter.extend(egui::Shape::dashed_line(
+        &around,
+        (1.0, FLOOR_BORDER),
+        dash,
+        gap,
+    ));
+    for (position, piece) in shared.pieces.iter().enumerate() {
+        let mut mesh = egui::Mesh::default();
+        fill(&mut mesh, view, rect, &piece.in_tile, CUT_TILE);
+        painter.add(mesh);
+        if position != pointed {
+            highlight(&painter, view, rect, &piece.in_tile, OUTLINE);
+        }
+    }
+    // Last, for its border to be over the others.
+    highlight(
+        &painter,
+        view,
+        rect,
+        &shared.pieces[pointed].in_tile,
+        HIGHLIGHT,
+    );
+    for (piece, name) in shared.pieces.iter().zip(names) {
+        name_piece(&painter, view, rect, &piece.in_tile, 0.0, name);
+    }
+}
+
 /// Draw the surface the flooring covers: a slight tint, and a dashed border
 /// telling it from the outline where the insets of the edges move it away.
 fn floor(
@@ -1560,6 +1703,10 @@ impl Canvas {
         start + (end - start) * 0.2
     }
 
+    pub fn point_on_screen(&self, point: Point, rect: egui::Rect) -> egui::Pos2 {
+        self.view.to_screen(point, rect)
+    }
+
     /// The center of the label of an edge, as of the last frame.
     pub fn edge_label_on_screen(&self, index: usize) -> egui::Pos2 {
         (self.edge_labels[index].expect("the edge is long enough for a label")).center()
@@ -1632,6 +1779,13 @@ mod tests {
 
     fn outline(tested: &Tested) -> &Outline {
         &tested.state().outline
+    }
+
+    #[test]
+    fn pieces_are_named_by_their_tile_then_a_letter() {
+        assert_eq!(piece_name(0, 0), "1a");
+        assert_eq!(piece_name(11, 25), "12z");
+        assert_eq!(piece_name(11, 26), "12aa");
     }
 
     #[test]
