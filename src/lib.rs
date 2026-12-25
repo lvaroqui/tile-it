@@ -13,11 +13,11 @@ mod tiling;
 mod versioned;
 
 pub use floor::Region;
-pub use geometry::{Point, Vector};
+pub use geometry::{Point, Vector, crosses_box};
 pub use outline::{Corner, Edge, Orientation, Outline, Rotation};
 pub use solver::{Conflict, Pin};
 pub use tiling::{
-    LaidTile, Layout, Offset, Pattern, PatternSettings, SharedPiece, SharedTile, Tile, Tiling,
+    CutPiece, CutTile, LaidTile, Layout, Measure, Offset, Pattern, PatternSettings, Tile, Tiling,
 };
 pub use versioned::VersionedFloorPlan;
 

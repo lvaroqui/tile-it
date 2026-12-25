@@ -544,24 +544,37 @@ mod tests {
     }
 
     #[test]
-    fn pointing_at_a_reused_cut_tells_what_shares_its_tile() {
+    fn pointing_at_a_cut_tells_what_shares_its_tile() {
         let mut tested = tiling_tab();
         choose_pattern(&mut tested, "Offset");
+        // Leaves some pieces alone in their tile.
+        (tested.state_mut().workspace.plan.tiling.pattern.offset).shift = 30.0;
+        tested.run();
         let state = tested.state_mut();
         let layout = state.workspace.layout.of(&state.workspace.plan);
         let at = |region: &tile_it::Region| {
             let middle = region.place_for(1.0, 1.0, 0.0).unwrap();
             (state.workspace.canvas).point_on_screen(middle, state.rect)
         };
-        let shared = at(layout.region(&layout.shared[0].pieces[1]));
+        let cut = |numbered: bool| {
+            let mut cut = layout.cut.iter();
+            cut.find(|cut| cut.number.is_some() == numbered).unwrap()
+        };
+        let shared = at(layout.region(&cut(true).pieces[1]));
+        let alone = at(layout.region(&cut(false).pieces[0]));
         let whole = layout.tiles.iter().find(|tile| !tile.is_cut).unwrap();
         let whole = at(&whole.pieces[0]);
 
-        for (pos, shown) in [(shared, true), (whole, false)] {
+        for (pos, is_shared, is_alone) in [
+            (shared, true, false),
+            (alone, false, true),
+            (whole, false, false),
+        ] {
             tested.event(egui::Event::PointerMoved(pos));
             tested.run_steps(60);
-            let tooltip = tested.query_by_label_contains("same tile: 1a, 1b");
-            assert_eq!(tooltip.is_some(), shown);
+            let shown = |text: &str| tested.query_by_label_contains(text).is_some();
+            assert_eq!(shown("same tile: 1a, 1b"), is_shared);
+            assert_eq!(shown("its own tile"), is_alone);
         }
     }
 
