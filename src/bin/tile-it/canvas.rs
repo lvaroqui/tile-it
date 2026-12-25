@@ -38,6 +38,11 @@ const FLOOR_BORDER: egui::Color32 = egui::Color32::from_gray(120);
 /// Lengths of the dashes of the border of the floor and of the gaps between
 /// them, on screen.
 const FLOOR_DASHES: (f32, f32) = (6.0, 4.0);
+/// Color of the outline of the room over the tiles, where it only tells how far
+/// the walls are.
+const FAINT_OUTLINE: egui::Color32 = egui::Color32::from_gray(130);
+/// Distance between the dots of this outline, and their radius, on screen.
+const OUTLINE_DOTS: (f32, f32) = (5.0, 0.8);
 const WHOLE_TILE: egui::Color32 = egui::Color32::from_rgb(104, 94, 80);
 const CUT_TILE: egui::Color32 = egui::Color32::from_rgb(72, 68, 63);
 const TILE_BORDER: egui::Color32 = egui::Color32::from_gray(28);
@@ -393,8 +398,8 @@ impl Canvas {
         self.selection.clear();
     }
 
-    /// Show the tiles laid on the floor of a plan, with its outline: nothing of
-    /// it can be changed, and nothing tells of its pins.
+    /// Show the tiles laid on the floor of a plan, with its outline in the
+    /// background: nothing of it can be changed, and nothing tells of its pins.
     pub fn show(&mut self, ui: &mut egui::Ui, plan: &FloorPlan, layout: &Layout) {
         let outline = &plan.outline;
         let (canvas, response) =
@@ -410,7 +415,8 @@ impl Canvas {
         let painter = ui.painter_at(canvas);
         painter.rect_filled(canvas, 0.0, BACKGROUND);
         grid(&painter, view, canvas);
-        floor(&painter, view, canvas, outline, plan.default_inset);
+        let floor = plan.floor();
+        fill_floor(&painter, view, canvas, &floor);
         tiles(&painter, view, canvas, layout);
         let pointed = (response.hover_pos())
             .filter(|_| !response.dragged())
@@ -420,14 +426,24 @@ impl Canvas {
                 highlight(&painter, view, canvas, layout.region(piece), HIGHLIGHT);
             }
         }
-        let on_screen: Vec<egui::Pos2> = (outline.corners.iter())
-            .map(|corner| view.to_screen(corner.position, canvas))
+        // Under the border of the floor, which hides it where they are the
+        // same.
+        let corners: Vec<Point> = (outline.corners.iter())
+            .map(|corner| corner.position)
             .collect();
-        for (index, &start) in on_screen.iter().enumerate() {
-            let end = on_screen[(index + 1) % on_screen.len()];
-            painter.line_segment([start, end], (EDGE_WIDTH, OUTLINE));
-            // Rounds the joint of the edges.
-            painter.circle_filled(start, EDGE_WIDTH / 2.0, OUTLINE);
+        let (spacing, radius) = OUTLINE_DOTS;
+        painter.extend(egui::Shape::dotted_line(
+            &closed_path(view, canvas, &corners),
+            FAINT_OUTLINE,
+            spacing,
+            radius,
+        ));
+        for contour in contours(&floor) {
+            for ends in closed_path(view, canvas, contour).windows(2) {
+                painter.line_segment([ends[0], ends[1]], (EDGE_WIDTH, OUTLINE));
+                // Rounds the joint of the edges.
+                painter.circle_filled(ends[0], EDGE_WIDTH / 2.0, OUTLINE);
+            }
         }
         if let Some(start) = layout.start {
             // A square, as the anchor the tiling starts from.
@@ -594,7 +610,19 @@ impl Canvas {
         let painter = ui.painter_at(canvas);
         painter.rect_filled(canvas, 0.0, BACKGROUND);
         grid(&painter, view, canvas);
-        floor(&painter, view, canvas, outline, default_inset);
+        let floor = outline.floor(default_inset);
+        fill_floor(&painter, view, canvas, &floor);
+        // Dashed, to tell it from the outline where the insets of the edges
+        // move it away.
+        for contour in contours(&floor) {
+            let (dash, gap) = FLOOR_DASHES;
+            painter.extend(egui::Shape::dashed_line(
+                &closed_path(view, canvas, contour),
+                (1.0, FLOOR_BORDER),
+                dash,
+                gap,
+            ));
+        }
 
         let on_screen: Vec<egui::Pos2> = (outline.corners.iter())
             .map(|corner| view.to_screen(corner.position, canvas))
@@ -1323,35 +1351,24 @@ fn cut_drawing(ui: &mut egui::Ui, tile: Tile, index: usize, shared: &SharedTile,
     }
 }
 
-/// Draw the surface the flooring covers: a slight tint, and a dashed border
-/// telling it from the outline where the insets of the edges move it away.
-fn floor(
-    painter: &egui::Painter,
-    view: View,
-    canvas: egui::Rect,
-    outline: &Outline,
-    default_inset: f64,
-) {
-    let on_screen = |point: Point| view.to_screen(point, canvas);
-    for region in outline.floor(default_inset) {
-        let mut mesh = egui::Mesh::default();
-        fill(&mut mesh, view, canvas, &region, FLOOR);
-        painter.add(mesh);
-
-        for contour in std::iter::once(&region.boundary).chain(&region.holes) {
-            // Closed by coming back to its first point.
-            let path: Vec<egui::Pos2> = (contour.iter().chain(contour.first()))
-                .map(|&point| on_screen(point))
-                .collect();
-            let (dash, gap) = FLOOR_DASHES;
-            painter.extend(egui::Shape::dashed_line(
-                &path,
-                (1.0, FLOOR_BORDER),
-                dash,
-                gap,
-            ));
-        }
+/// Slightly tint the surface the flooring covers.
+fn fill_floor(painter: &egui::Painter, view: View, canvas: egui::Rect, floor: &[Region]) {
+    let mut mesh = egui::Mesh::default();
+    for region in floor {
+        fill(&mut mesh, view, canvas, region, FLOOR);
     }
+    painter.add(mesh);
+}
+
+fn contours(regions: &[Region]) -> impl Iterator<Item = &Vec<Point>> {
+    (regions.iter()).flat_map(|region| std::iter::once(&region.boundary).chain(&region.holes))
+}
+
+/// A loop of points on screen, closed by coming back to its first point.
+fn closed_path(view: View, canvas: egui::Rect, contour: &[Point]) -> Vec<egui::Pos2> {
+    (contour.iter().chain(contour.first()))
+        .map(|&point| view.to_screen(point, canvas))
+        .collect()
 }
 
 /// A text of a label.
