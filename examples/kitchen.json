@@ -10,7 +10,8 @@
         "edge": {
           "length": 3040.0,
           "orientation": "Vertical"
-        }
+        },
+        "anchor": true
       },
       {
         "position": {
