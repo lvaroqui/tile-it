@@ -36,6 +36,13 @@ pub struct Tile {
     pub width: f64,
 }
 
+impl Tile {
+    /// Surface of the tile, in square millimeters.
+    pub fn area(self) -> f64 {
+        self.length * self.width
+    }
+}
+
 /// The pattern in use, and the settings of every pattern: those of the others
 /// are kept for when they are selected again.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -493,7 +500,7 @@ fn cut_together(mut pieces: Vec<Piece>, tile: Tile, saw: f64) -> Vec<Vec<Piece>>
                 cut.pieces.push(piece);
             }
             None => cut_tiles.push(CutTile {
-                left: tile.length * tile.width - piece.area,
+                left: tile.area() - piece.area,
                 pieces: vec![piece],
             }),
         }

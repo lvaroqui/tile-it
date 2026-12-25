@@ -319,6 +319,11 @@ impl Workspace {
             );
             ui.strong(layout.needed.to_string());
             ui.end_row();
+            ui.strong("Surface")
+                .on_hover_text("Of all the tiles needed, before they are cut: what to order");
+            let surface = layout.needed as f64 * self.plan.tiling.tile.area();
+            ui.strong(square_meters(surface));
+            ui.end_row();
         });
     }
 
