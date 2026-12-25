@@ -265,6 +265,18 @@ impl Workspace {
                     .suffix("°")
                     .update_while_editing(false),
             );
+            let (length_cut_range, width_cut_range) =
+                (tiling.length_cut_range(), tiling.width_cut_range());
+            row(
+                "Length cut",
+                "Cut off the length of the first tile, moving all the rows along",
+                millimeters(&mut tiling.length_cut, length_cut_range, 1.0),
+            );
+            row(
+                "Width cut",
+                "Cut off the width of the first row, moving all the others along",
+                millimeters(&mut tiling.width_cut, width_cut_range, 1.0),
+            );
         });
         ui.separator();
 

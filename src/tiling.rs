@@ -24,6 +24,14 @@ pub struct Tiling {
     /// Direction of the rows, in degrees from the horizontal, growing
     /// clockwise on screen.
     pub angle: f64,
+    /// How much is cut off the length of the first tile, at the start of the
+    /// first row, in millimeters. The other rows move along with it, whatever
+    /// the pattern.
+    pub length_cut: f64,
+    /// How much is cut off the width of the first row, on the side it starts
+    /// from, in millimeters. The other rows move along with it, whatever the
+    /// pattern.
+    pub width_cut: f64,
     pub pattern: PatternSettings,
 }
 
@@ -116,6 +124,8 @@ impl Default for Tiling {
             joint: 0.0,
             saw: 3.0,
             angle: 0.0,
+            length_cut: 0.0,
+            width_cut: 0.0,
             pattern: PatternSettings::default(),
         }
     }
@@ -128,6 +138,18 @@ impl Tiling {
     pub const SAW_RANGE: RangeInclusive<f64> = 0.0..=10.0;
     /// The other half turn gives the same rows.
     pub const ANGLE_RANGE: RangeInclusive<f64> = 0.0..=180.0;
+
+    /// Bounds of [`Tiling::length_cut`]: cutting off more is starting with the
+    /// next tile.
+    pub fn length_cut_range(&self) -> RangeInclusive<f64> {
+        0.0..=self.tile.length
+    }
+
+    /// Bounds of [`Tiling::width_cut`]: cutting off more is starting with the
+    /// next row.
+    pub fn width_cut_range(&self) -> RangeInclusive<f64> {
+        0.0..=self.tile.width
+    }
 
     /// Turn the rows along with the room.
     pub(crate) fn rotate(&mut self, rotation: Rotation) {
@@ -286,8 +308,8 @@ const NEGLIGIBLE_AREA: f64 = 1.0;
 /// Under this sine, a direction is across another.
 const ACROSS_SINE: f64 = 1e-6;
 
-/// The frame of the rows. Its axes go from the start of the tiling toward the
-/// inside of the room, so it may be mirrored.
+/// The frame of the rows. Its axes go from the corner the tiling starts from
+/// toward the inside of the room, so it may be mirrored.
 struct Frame {
     origin: Point,
     along: Vector,
@@ -320,6 +342,15 @@ impl Frame {
             along: toward_inside(0),
             across: toward_inside(1),
             flipped,
+        }
+    }
+
+    /// The same frame with its origin moved back, along the rows and across
+    /// them.
+    fn moved_back(self, along: f64, across: f64) -> Self {
+        Self {
+            origin: self.origin - self.along * along - self.across * across,
+            ..self
         }
     }
 
@@ -582,9 +613,11 @@ fn cut_together(mut pieces: Vec<Piece>, tile: Tile, saw: f64) -> Vec<Vec<Piece>>
 impl FloorPlan {
     /// Lay the tiles on the [floor](FloorPlan::floor).
     ///
-    /// A corner of the first tile is where the floor has its corner at the
-    /// [anchor](crate::Outline::anchor) of the outline, and the tile goes from
-    /// there toward the inside of the room.
+    /// The first row starts where the floor has its corner at the
+    /// [anchor](crate::Outline::anchor) of the outline, and goes from there
+    /// toward the inside of the room. Its first tile has a corner there, unless
+    /// some of its [length](Tiling::length_cut) or of its
+    /// [width](Tiling::width_cut) is cut off.
     pub fn layout(&self) -> Layout {
         let floor = self.floor();
         if floor.is_empty() {
@@ -604,7 +637,10 @@ impl FloorPlan {
         let joint = clamped(self.tiling.joint, Tiling::JOINT_RANGE);
         let saw = clamped(self.tiling.saw, Tiling::SAW_RANGE);
 
-        let frame = Frame::new(start, inward, self.tiling.angle);
+        let length_cut = clamped(self.tiling.length_cut, 0.0..=tile.length);
+        let width_cut = clamped(self.tiling.width_cut, 0.0..=tile.width);
+        // The patterns start from the origin, so this moves any of them.
+        let frame = Frame::new(start, inward, self.tiling.angle).moved_back(length_cut, width_cut);
         let floor = RowFloor::new(&floor, &frame);
         let mut tiles = Vec::new();
         let mut cut_pieces = Vec::new();
@@ -751,6 +787,43 @@ mod tests {
         assert!(boxes.contains(&[0, 0, 390, 240]));
         assert!(boxes.contains(&[200, 250, 590, 490]));
         assert!(boxes.contains(&[0, 250, 190, 490]));
+    }
+
+    #[test]
+    fn the_first_cuts_move_the_rows_of_any_pattern() {
+        // First tiles of the first two rows, from the top left corner.
+        for (pattern, second) in [
+            (PatternSettings::default(), [0, 150, 250, 400]),
+            // Starts 200 further than the first row.
+            (offset(50.0), [0, 150, 50, 400]),
+        ] {
+            let mut plan = plan(&SQUARE, 400.0, 250.0);
+            plan.tiling.pattern = pattern;
+            plan.tiling.length_cut = 150.0;
+            plan.tiling.width_cut = 100.0;
+            let boxes = boxes(&plan.layout());
+            assert!(boxes.contains(&[0, 0, 250, 150]), "{pattern:?}");
+            assert!(boxes.contains(&[250, 0, 650, 150]), "{pattern:?}");
+            assert!(boxes.contains(&second), "{pattern:?}");
+        }
+    }
+
+    #[test]
+    fn the_first_cuts_are_at_the_anchor() {
+        let mut plan = plan(&SQUARE, 400.0, 250.0);
+        plan.tiling.length_cut = 150.0;
+        plan.tiling.width_cut = 100.0;
+        plan.outline.set_anchor(2);
+        let layout = plan.layout();
+        assert_eq!(layout.start, Some(Point::new(1000.0, 1000.0)));
+        assert!(boxes(&layout).contains(&[750, 850, 1000, 1000]));
+        // Cutting off the whole tile is starting with the next one.
+        plan.tiling.length_cut = 400.0;
+        plan.tiling.width_cut = 250.0;
+        let whole = boxes(&plan.layout());
+        plan.tiling.length_cut = 0.0;
+        plan.tiling.width_cut = 0.0;
+        assert_eq!(whole, boxes(&plan.layout()));
     }
 
     #[test]
@@ -1022,6 +1095,8 @@ mod tests {
         let mut plan = plan(&SQUARE, 300.0, 100.0);
         plan.tiling.joint = 3.0;
         plan.tiling.saw = 2.0;
+        plan.tiling.length_cut = 120.0;
+        plan.tiling.width_cut = 40.0;
         plan.tiling.angle = 30.0;
         // The settings of a pattern that is not selected are saved too.
         plan.tiling.pattern = offset(20.0);
