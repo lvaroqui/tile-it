@@ -10,8 +10,7 @@
         "edge": {
           "length": 3040.0,
           "orientation": "Vertical"
-        },
-        "anchor": true
+        }
       },
       {
         "position": {
@@ -245,7 +244,8 @@
         "edge": {
           "length": 3565.0,
           "orientation": "Horizontal"
-        }
+        },
+        "anchor": true
       }
     ]
   },
@@ -258,10 +258,16 @@
     "joint": 0.0,
     "saw": 3.0,
     "angle": 0.0,
+    "length_cut": 0.0,
+    "width_cut": 0.0,
     "pattern": {
-      "type": "Offset",
+      "type": "Offcuts",
       "offset": {
         "shift": 30.0
+      },
+      "offcuts": {
+        "min_length": 300.0,
+        "min_spacing": 200.0
       }
     }
   }
