@@ -1,6 +1,7 @@
 //! The tiles covering the floor: how they are laid, and where that puts them.
 
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
+use std::rc::Rc;
 
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
@@ -9,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::geometry::{Point, Vector, crosses_box, encloses, signed_area};
 use crate::{FloorPlan, Region, Rotation};
+
+mod offcuts;
 
 /// How the floor is tiled.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,6 +62,7 @@ pub struct PatternSettings {
     #[serde(rename = "type")]
     pub selected: Pattern,
     pub offset: Offset,
+    pub offcuts: Offcuts,
 }
 
 /// How the tiles are arranged.
@@ -69,6 +73,9 @@ pub enum Pattern {
     Grid,
     /// Each row is shifted from the previous one, always the same way.
     Offset,
+    /// Each row starts with what is left of the tile that ended a previous one,
+    /// or with a new tile where that would be worse.
+    Offcuts,
 }
 
 /// Settings of [`Pattern::Offset`].
@@ -84,26 +91,88 @@ impl Default for Offset {
     }
 }
 
-impl PatternSettings {
-    /// Where to put the tiles for them to cover the floor, as the corner of
-    /// each with the lowest coordinates. Some may be out of the floor.
-    ///
-    /// Everything is in the frame of the rows: `x` along them, `y` across them,
-    /// and the origin where the tiling starts.
-    fn place(self, floor: &RowFloor, tile: Tile, joint: f64) -> Vec<Point> {
-        match self.selected {
-            Pattern::Grid => shifted_rows(floor, tile, joint, 0.0),
-            Pattern::Offset => shifted_rows(floor, tile, joint, self.offset.shift / 100.0),
+/// Settings of [`Pattern::Offcuts`]: what each row aims for, and gets as close
+/// to as it can.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Offcuts {
+    /// Shortest length of the first and the last piece of a row, along their
+    /// longest side, in millimeters.
+    pub min_length: f64,
+    /// Shortest distance along the rows between the joints of a row and those
+    /// of the previous one, in millimeters.
+    pub min_spacing: f64,
+}
+
+impl Default for Offcuts {
+    fn default() -> Self {
+        Self {
+            min_length: 300.0,
+            min_spacing: 200.0,
         }
     }
+}
+
+/// Where a pattern puts a tile, in the frame of the rows: `x` along them, `y`
+/// across them, and the origin where the tiling starts.
+struct Placement {
+    /// The corner of the tile with the lowest coordinates.
+    at: Point,
+    /// The part of the floor to cut the tile to, for a tile that is only for
+    /// this part. The others are cut to the whole floor.
+    slice: Option<Rc<RowFloor>>,
+    /// The placement of the tile it is cut out of, by its index, when the
+    /// pattern tells: the same for all those cut out of this tile, itself
+    /// included.
+    cut_from: Option<usize>,
+}
+
+impl PatternSettings {
+    /// Where to put the tiles for them to cover the floor. Some may be out of
+    /// it.
+    fn place(
+        self,
+        floor: &RowFloor,
+        tile: Tile,
+        joint: f64,
+        saw: f64,
+        length_cut: f64,
+    ) -> Vec<Placement> {
+        let shifted = |shift: f64| {
+            (shifted_rows(floor, tile, joint, shift).into_iter())
+                .map(|at| Placement {
+                    at,
+                    slice: None,
+                    cut_from: None,
+                })
+                .collect()
+        };
+        match self.selected {
+            Pattern::Grid => shifted(0.0),
+            Pattern::Offset => shifted(self.offset.shift / 100.0),
+            Pattern::Offcuts => offcuts::place(
+                floor,
+                &offcuts::Rules {
+                    tile,
+                    joint,
+                    saw,
+                    length_cut,
+                    targets: self.offcuts,
+                },
+            ),
+        }
+    }
+}
+
+/// The multiples of `step` to start from to cover from `min` to `max`.
+fn steps(min: f64, max: f64, step: f64) -> Range<i64> {
+    (min / step).floor() as i64..(max / step).ceil() as i64
 }
 
 /// Rows each starting `shift` further than the previous one, as a ratio of a
 /// tile and its joint.
 fn shifted_rows(floor: &RowFloor, tile: Tile, joint: f64, shift: f64) -> Vec<Point> {
     let (column_step, row_step) = (tile.length + joint, tile.width + joint);
-    let steps =
-        |min: f64, max: f64, step: f64| (min / step).floor() as i64..(max / step).ceil() as i64;
     steps(floor.min.y, floor.max.y, row_step)
         .flat_map(|row| {
             let start = (row as f64 * shift).rem_euclid(1.0) * column_step;
@@ -384,24 +453,50 @@ struct RowFloor {
 
 impl RowFloor {
     fn new(floor: &[Region], frame: &Frame) -> Self {
-        let (mut min, mut max) = (
-            Point::new(f64::INFINITY, f64::INFINITY),
-            Point::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-        );
-        let mut to_rows = |&point: &Point| {
+        let to_rows = |&point: &Point| {
             let point = frame.to_rows(point);
-            min = Point::new(min.x.min(point.x), min.y.min(point.y));
-            max = Point::new(max.x.max(point.x), max.y.max(point.y));
             [point.x, point.y]
         };
         let regions = (floor.iter())
             .map(|region| {
                 (std::iter::once(&region.boundary).chain(&region.holes))
-                    .map(|contour| contour.iter().map(&mut to_rows).collect())
+                    .map(|contour| contour.iter().map(to_rows).collect())
                     .collect()
             })
             .collect();
+        Self::from_regions(regions)
+    }
+
+    fn from_regions(regions: Vec<Vec<Vec<[f64; 2]>>>) -> Self {
+        let (mut min, mut max) = (
+            Point::new(f64::INFINITY, f64::INFINITY),
+            Point::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+        );
+        for &[x, y] in regions.iter().flatten().flatten() {
+            min = Point::new(min.x.min(x), min.y.min(y));
+            max = Point::new(max.x.max(x), max.y.max(y));
+        }
         Self { regions, min, max }
+    }
+
+    /// The parts of the floor under a row that are apart from each other, along
+    /// the row.
+    fn slices(&self, top: f64, width: f64) -> Vec<Self> {
+        let (left, right, bottom) = (self.min.x - 1.0, self.max.x + 1.0, top + width);
+        let row = vec![[left, top], [right, top], [right, bottom], [left, bottom]];
+        let inside = row.overlay(&self.regions, OverlayRule::Intersect, FillRule::NonZero);
+        let mut slices: Vec<Self> = (inside.into_iter())
+            .filter(|shape| {
+                shape.first().is_some_and(|boundary| {
+                    let points: Vec<Point> =
+                        boundary.iter().map(|&[x, y]| Point::new(x, y)).collect();
+                    signed_area(&points).abs() > NEGLIGIBLE_AREA
+                })
+            })
+            .map(|shape| Self::from_regions(vec![shape]))
+            .collect();
+        slices.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+        slices
     }
 
     fn edges(&self) -> impl Iterator<Item = ([f64; 2], [f64; 2])> {
@@ -463,6 +558,8 @@ impl RowFloor {
 struct Piece {
     /// Index of the tile it is laid as, and its index in the pieces of it.
     laid: (usize, usize),
+    /// See [`Placement::cut_from`].
+    cut_from: Option<usize>,
     /// Its contours in the frame of the rows, from the corner of the tile.
     ///
     /// As a piece is not turned, and its sides that are not cut have to be
@@ -475,10 +572,10 @@ struct Piece {
 }
 
 impl Piece {
-    fn new(region: &Region, laid: (usize, usize), at: Point, frame: &Frame) -> Self {
+    fn new(region: &Region, laid: (usize, usize), placement: &Placement, frame: &Frame) -> Self {
         let (mut min, mut max) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         let mut to_tile = |&point: &Point| {
-            let from_corner = frame.to_rows(point) - at;
+            let from_corner = frame.to_rows(point) - placement.at;
             let point = [from_corner.x, from_corner.y];
             for axis in 0..2 {
                 min[axis] = min[axis].min(point[axis]);
@@ -491,6 +588,7 @@ impl Piece {
             .collect();
         Self {
             laid,
+            cut_from: placement.cut_from,
             contours,
             min,
             max,
@@ -582,18 +680,24 @@ fn distance_to_segment(point: Point, start: Point, end: Point) -> f64 {
 
 /// The pieces to cut out of each tile, with a saw of a given width.
 ///
-/// Each piece, from the largest one, is cut out of the first tile that still
+/// The pieces that the pattern cuts out of the same tile come first. Then each
+/// of the others, from the largest one, is cut out of the first tile that still
 /// has the part it needs.
 fn cut_together(mut pieces: Vec<Piece>, tile: Tile, saw: f64) -> Vec<Vec<Piece>> {
     struct Started {
         left: f64,
+        cut_from: Option<usize>,
         pieces: Vec<Piece>,
     }
-    pieces.sort_by(|a, b| b.area.total_cmp(&a.area));
+    pieces.sort_by(|a, b| {
+        let is_loose = |piece: &Piece| piece.cut_from.is_none();
+        (is_loose(a).cmp(&is_loose(b))).then(b.area.total_cmp(&a.area))
+    });
     let mut cut_tiles: Vec<Started> = Vec::new();
     for piece in pieces {
         let from = cut_tiles.iter_mut().find(|cut| {
-            piece.area <= cut.left + NEGLIGIBLE_AREA
+            (piece.cut_from.is_none() || piece.cut_from == cut.cut_from)
+                && piece.area <= cut.left + NEGLIGIBLE_AREA
                 && cut.pieces.iter().all(|other| piece.fits_with(other, saw))
         });
         match from {
@@ -603,6 +707,7 @@ fn cut_together(mut pieces: Vec<Piece>, tile: Tile, saw: f64) -> Vec<Vec<Piece>>
             }
             None => cut_tiles.push(Started {
                 left: tile.area() - piece.area,
+                cut_from: piece.cut_from,
                 pieces: vec![piece],
             }),
         }
@@ -645,16 +750,17 @@ impl FloorPlan {
         let mut tiles = Vec::new();
         let mut cut_pieces = Vec::new();
         let mut whole_count = 0;
-        for at in self.tiling.pattern.place(&floor, tile, joint) {
-            let Some(laid) = floor.cut(at, tile, &frame) else {
+        let pattern = self.tiling.pattern;
+        for placement in pattern.place(&floor, tile, joint, saw, length_cut) {
+            let cut_to = placement.slice.as_deref().unwrap_or(&floor);
+            let Some(laid) = cut_to.cut(placement.at, tile, &frame) else {
                 continue;
             };
             if laid.is_cut {
                 let pieces = laid.pieces.iter().enumerate();
-                cut_pieces.extend(
-                    pieces
-                        .map(|(index, piece)| Piece::new(piece, (tiles.len(), index), at, &frame)),
-                );
+                cut_pieces.extend(pieces.map(|(index, piece)| {
+                    Piece::new(piece, (tiles.len(), index), &placement, &frame)
+                }));
             } else {
                 whole_count += 1;
             }
@@ -705,6 +811,7 @@ mod tests {
         PatternSettings {
             selected: Pattern::Offset,
             offset: Offset { shift },
+            ..PatternSettings::default()
         }
     }
 
@@ -1023,7 +1130,11 @@ mod tests {
         let mut plan = FloorPlan::from_json(include_str!("../examples/kitchen.json")).unwrap();
         plan.tiling = Tiling::default();
         let floor: f64 = plan.floor().iter().map(Region::area).sum();
-        for pattern in [PatternSettings::default(), offset(30.0)] {
+        let offcuts = PatternSettings {
+            selected: Pattern::Offcuts,
+            ..PatternSettings::default()
+        };
+        for pattern in [PatternSettings::default(), offset(30.0), offcuts] {
             plan.tiling.pattern = pattern;
             for angle in [0.0, 26.7, 45.0, 90.0, 135.0, 180.0] {
                 plan.tiling.angle = angle;

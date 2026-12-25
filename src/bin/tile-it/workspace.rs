@@ -269,7 +269,9 @@ impl Workspace {
                 (tiling.length_cut_range(), tiling.width_cut_range());
             row(
                 "Length cut",
-                "Cut off the length of the first tile, moving all the rows along",
+                "Cut off the length of the first tile, moving all the rows along. \
+                 The offcuts pattern only follows it on the first row, and chooses \
+                 by itself at 0",
                 millimeters(&mut tiling.length_cut, length_cut_range, 1.0),
             );
             row(
@@ -286,11 +288,12 @@ impl Workspace {
             let name = |pattern: Pattern| match pattern {
                 Pattern::Grid => "Grid",
                 Pattern::Offset => "Offset",
+                Pattern::Offcuts => "Offcuts",
             };
             egui::ComboBox::from_id_salt("pattern")
                 .selected_text(name(pattern.selected))
                 .show_ui(ui, |ui| {
-                    for choice in [Pattern::Grid, Pattern::Offset] {
+                    for choice in [Pattern::Grid, Pattern::Offset, Pattern::Offcuts] {
                         ui.selectable_value(&mut pattern.selected, choice, name(choice));
                     }
                 })
@@ -310,6 +313,26 @@ impl Workspace {
                         .update_while_editing(false);
                     ui.add(field).labelled_by(name.id);
                     ui.end_row();
+                }
+                Pattern::Offcuts => {
+                    let targets = &mut pattern.offcuts;
+                    for (name, help, target) in [
+                        (
+                            "Min length",
+                            "Aimed for at both ends of each row, along the longest side",
+                            &mut targets.min_length,
+                        ),
+                        (
+                            "Min spacing",
+                            "Aimed for between the joints of a row and those of the previous one",
+                            &mut targets.min_spacing,
+                        ),
+                    ] {
+                        let name = ui.label(name).on_hover_text(help);
+                        let field = millimeters(target, 0.0..=*Tiling::SIDE_RANGE.end(), 1.0);
+                        ui.add(field).labelled_by(name.id);
+                        ui.end_row();
+                    }
                 }
             }
         });

@@ -17,7 +17,8 @@ pub use geometry::{Point, Vector, crosses_box};
 pub use outline::{Corner, Edge, Orientation, Outline, Rotation};
 pub use solver::{Conflict, Pin};
 pub use tiling::{
-    CutPiece, CutTile, LaidTile, Layout, Measure, Offset, Pattern, PatternSettings, Tile, Tiling,
+    CutPiece, CutTile, LaidTile, Layout, Measure, Offcuts, Offset, Pattern, PatternSettings, Tile,
+    Tiling,
 };
 pub use versioned::VersionedFloorPlan;
 
