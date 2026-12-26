@@ -267,7 +267,7 @@
       },
       "offcuts": {
         "min_length": 300.0,
-        "min_spacing": 396.0
+        "min_spacing": 400.0
       }
     }
   }
