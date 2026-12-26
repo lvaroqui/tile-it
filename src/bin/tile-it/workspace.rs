@@ -6,8 +6,8 @@ use eframe::egui;
 use history_tree::History;
 use serde::{Deserialize, Serialize};
 use tile_it::{
-    FloorPlan, Layout, Pattern, PlinthJoints, PlinthPiece, PlinthSettings, Plinths, Rotation,
-    Tiling,
+    FloorPlan, JointCut, Layout, Pattern, PlinthJoints, PlinthPiece, PlinthSettings, Plinths,
+    Rotation, Tiling,
 };
 
 use crate::canvas::Canvas;
@@ -462,6 +462,25 @@ impl Workspace {
                         PlinthJoints::Equal,
                     ] {
                         ui.selectable_value(&mut settings.joints, choice, name(choice));
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+            ui.end_row();
+            let label = (ui.label("Joint cut")).on_hover_text(
+                "How to cut the pieces where they meet along a wall. \
+                 At 45°, the left one goes over the other, which hides the wall \
+                 if they move apart",
+            );
+            let name = |cut: JointCut| match cut {
+                JointCut::Overlapping => "45°",
+                JointCut::Straight => "Straight",
+            };
+            egui::ComboBox::from_id_salt("joint_cut")
+                .selected_text(name(settings.joint_cut))
+                .show_ui(ui, |ui| {
+                    for choice in [JointCut::Overlapping, JointCut::Straight] {
+                        ui.selectable_value(&mut settings.joint_cut, choice, name(choice));
                     }
                 })
                 .response

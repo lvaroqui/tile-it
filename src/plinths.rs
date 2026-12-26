@@ -34,6 +34,7 @@ pub struct PlinthSettings {
     /// millimeters.
     pub saw: f64,
     pub joints: PlinthJoints,
+    pub joint_cut: JointCut,
     /// Shortest piece to put on a wall longer than a bar, in millimeters.
     /// [`PlinthJoints::Equal`] does not need it.
     pub min_length: f64,
@@ -53,6 +54,16 @@ pub enum PlinthJoints {
     Equal,
 }
 
+/// How to cut the two pieces that meet at a joint of a wall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum JointCut {
+    Straight,
+    /// At 45 degrees, for a piece to go over the other: a joint that opens does
+    /// not show the wall. This takes one more thickness of plinth.
+    #[default]
+    Overlapping,
+}
+
 impl Default for PlinthSettings {
     fn default() -> Self {
         Self {
@@ -60,6 +71,7 @@ impl Default for PlinthSettings {
             thickness: 15.0,
             saw: 3.0,
             joints: PlinthJoints::default(),
+            joint_cut: JointCut::default(),
             min_length: 300.0,
         }
     }
@@ -81,9 +93,10 @@ impl PlinthSettings {
             thickness,
             saw: clamped(self.saw, Self::SAW_RANGE),
             joints: self.joints,
-            // Long enough to hold a mitre, and short enough to always be
-            // possible: equal pieces are over half a bar.
-            min_length: self.min_length.max(4.0 * thickness).min(length / 2.0),
+            joint_cut: self.joint_cut,
+            // Long enough to hold a mitre and an overlapping joint, and short
+            // enough to always be possible: equal pieces are over half a bar.
+            min_length: self.min_length.max(5.0 * thickness).min(length / 2.0),
         }
     }
 }
@@ -135,6 +148,17 @@ impl EndCut {
         Self {
             reach: -thickness * half.tan(),
             angle: half.abs().to_degrees(),
+        }
+    }
+
+    /// The ends that meet at a joint, on its left then on its right. The left
+    /// one goes over the other when they overlap.
+    fn joint(cut: JointCut, thickness: f64) -> [Self; 2] {
+        match cut {
+            JointCut::Straight => [Self::default(); 2],
+            JointCut::Overlapping => {
+                [thickness, -thickness].map(|reach| Self { reach, angle: 45.0 })
+            }
         }
     }
 
@@ -212,8 +236,9 @@ impl Wall {
         }
     }
 
-    /// Its plinth in pieces of some lengths, which add up to its own.
-    fn pieces(&self, lengths: &[f64]) -> Vec<PlinthPiece> {
+    /// Its plinth in pieces of the lengths told by a [`Joiner`], with the ends
+    /// that meet at each joint.
+    fn pieces(&self, lengths: &[f64], joint: [EndCut; 2]) -> Vec<PlinthPiece> {
         let mut whole = self.whole();
         let Some(along) = (self.end - self.start).normalized() else {
             return Vec::new();
@@ -224,26 +249,42 @@ impl Wall {
             let end = whole.start + along * (length - whole.cuts[0].reach.max(0.0));
             pieces.push(PlinthPiece {
                 end,
-                cuts: [whole.cuts[0], EndCut::default()],
+                cuts: [whole.cuts[0], joint[0]],
                 ..whole
             });
             whole.start = end;
-            whole.cuts[0] = EndCut::default();
+            whole.cuts[0] = joint[1];
         }
-        debug_assert!((whole.length() - last).abs() < 1.0, "{lengths:?}");
+        debug_assert!(
+            (whole.length() - joint[0].reach - last).abs() < 1.0,
+            "{lengths:?}"
+        );
         pieces.push(whole);
         pieces
     }
 }
 
 /// How a wall is divided in pieces no longer than a bar.
+///
+/// All its lengths, those of the walls included, are without the overlap of a
+/// joint: this way, the pieces of a wall add up to it however they are joined.
+/// The overlap is lost with each piece cut out of a bar, as what the saw takes.
 struct Joiner {
     bar: f64,
+    /// Lost between two pieces of a bar: the width of the saw and the overlap.
     saw: f64,
     min_length: f64,
 }
 
 impl Joiner {
+    fn new(settings: &PlinthSettings, overlap: f64) -> Self {
+        Self {
+            bar: settings.length - overlap,
+            saw: settings.saw + overlap,
+            min_length: settings.min_length - overlap,
+        }
+    }
+
     /// The fewest pieces a wall can be made of.
     fn count(&self, wall: f64) -> usize {
         (((wall - NEGLIGIBLE_LENGTH) / self.bar).ceil() as usize).max(1)
@@ -262,7 +303,7 @@ impl Joiner {
     fn starting_with(&self, first: &[f64], wall: f64) -> Option<Vec<f64>> {
         let rest = wall - first.iter().sum::<f64>();
         let mut pieces = first.to_vec();
-        if rest > NEGLIGIBLE_LENGTH {
+        if rest > NEGLIGIBLE_LENGTH || pieces.is_empty() {
             let whole = self.count(rest) - 1;
             pieces.extend(std::iter::repeat_n(self.bar, whole));
             pieces.push(rest - whole as f64 * self.bar);
@@ -495,23 +536,20 @@ impl FloorPlan {
     /// where there is none is cut straight.
     pub fn plinths(&self) -> Plinths {
         let settings = self.plinths.clamped();
-        let joiner = Joiner {
-            bar: settings.length,
-            saw: settings.saw,
-            min_length: settings.min_length,
-        };
+        let joint = EndCut::joint(settings.joint_cut, settings.thickness);
+        let overlap = joint[0].reach;
+        let joiner = Joiner::new(&settings, overlap);
         let walls = self.plinth_walls(settings.thickness);
-        let lengths: Vec<f64> = walls.iter().map(Wall::length).collect();
+        let lengths: Vec<f64> = walls.iter().map(|wall| wall.length() - overlap).collect();
         let divided = match settings.joints {
             PlinthJoints::FewestBars => joiner.fewest_bars(&lengths),
             PlinthJoints::WholeFirst => lengths.iter().map(|&l| joiner.whole_first(l)).collect(),
             PlinthJoints::Equal => lengths.iter().map(|&l| joiner.equal(l)).collect(),
         };
         let pieces: Vec<PlinthPiece> = (walls.iter().zip(&divided))
-            .flat_map(|(wall, lengths)| wall.pieces(lengths))
+            .flat_map(|(wall, lengths)| wall.pieces(lengths, joint))
             .collect();
-        let lengths: Vec<f64> = pieces.iter().map(PlinthPiece::length).collect();
-        let mut packed = joiner.pack(&lengths, THOROUGH_SEARCH);
+        let mut packed = joiner.pack(&divided.concat(), THOROUGH_SEARCH);
         for bar in &mut packed {
             bar.sort_unstable();
         }
@@ -561,11 +599,11 @@ mod tests {
         bars.flat_map(|bar| bar.pieces).collect()
     }
 
-    /// Lengths of the pieces along the wall, to the millimeter, from the left.
+    /// Lengths of the pieces, to the millimeter, from the left.
     fn lengths(plan: &FloorPlan) -> Vec<f64> {
         let mut pieces = pieces(plan);
         pieces.sort_by(|a, b| a.start.x.total_cmp(&b.start.x));
-        pieces.iter().map(|piece| piece.back().round()).collect()
+        pieces.iter().map(|piece| piece.length().round()).collect()
     }
 
     #[test]
@@ -680,17 +718,61 @@ mod tests {
 
     #[test]
     fn each_strategy_joins_a_long_wall_in_its_way() {
-        let lengths =
-            |wall: f64, joints| lengths(&only_the_first(plan(&rectangle(wall, 1000.0), joints)));
-        for joints in [PlinthJoints::WholeFirst, PlinthJoints::FewestBars] {
-            assert_eq!(lengths(6000.0, joints), [2400.0, 2400.0, 1200.0]);
-            // Not a piece of 100.
-            assert_eq!(lengths(4900.0, joints), [2400.0, 2200.0, 300.0]);
-            assert_eq!(lengths(2400.0, joints), [2400.0]);
+        // Each joint that overlaps takes 15 more.
+        for (joint_cut, overlap) in [(JointCut::Straight, 0.0), (JointCut::Overlapping, 15.0)] {
+            let lengths = |wall: f64, joints| {
+                let mut plan = only_the_first(plan(&rectangle(wall, 1000.0), joints));
+                plan.plinths.joint_cut = joint_cut;
+                lengths(&plan)
+            };
+            let twice = 2.0 * overlap;
+            for joints in [PlinthJoints::WholeFirst, PlinthJoints::FewestBars] {
+                assert_eq!(lengths(6000.0, joints), [2400.0, 2400.0, 1200.0 + twice]);
+                // Not a piece of 100.
+                assert_eq!(lengths(4900.0, joints), [2400.0, 2200.0 + twice, 300.0]);
+                assert_eq!(lengths(2400.0, joints), [2400.0]);
+            }
+            let equal = PlinthJoints::Equal;
+            assert_eq!(lengths(6000.0, equal), [2000.0 + twice / 3.0; 3]);
+            assert_eq!(lengths(2400.0, equal), [2400.0]);
         }
-        let equal = PlinthJoints::Equal;
-        assert_eq!(lengths(6000.0, equal), [2000.0; 3]);
-        assert_eq!(lengths(2400.0, equal), [2400.0]);
+    }
+
+    #[test]
+    fn the_left_piece_of_a_joint_goes_over_the_right_one() {
+        let mut plan = only_the_first(plan(&rectangle(4000.0, 1000.0), PlinthJoints::WholeFirst));
+        for _ in 0..2 {
+            let pieces = pieces(&plan);
+            let [left, right] = &pieces[..] else {
+                panic!("{pieces:?}");
+            };
+            // The front goes to the end of the bar, the back stops before.
+            assert_eq!((left.back(), left.front()), (2385.0, 2400.0));
+            assert_eq!((right.back(), right.front()), (1615.0, 1600.0));
+            assert_eq!([left.cuts[1].angle, right.cuts[0].angle], [45.0; 2]);
+            assert!(left.cuts[0].is_straight() && right.cuts[1].is_straight());
+            assert!(left.corners()[1].distance(right.corners()[0]) < 1e-6);
+            assert!(left.corners()[2].distance(right.corners()[3]) < 1e-6);
+            // The same wall, drawn the other way around.
+            plan.outline.corners.reverse();
+            for (index, corner) in plan.outline.corners.iter_mut().enumerate() {
+                corner.edge.plinth = Some(index == 2);
+            }
+        }
+    }
+
+    #[test]
+    fn a_wall_as_short_as_an_overlap_has_its_plinth() {
+        for joints in [
+            PlinthJoints::FewestBars,
+            PlinthJoints::WholeFirst,
+            PlinthJoints::Equal,
+        ] {
+            for wall in [5.0, 15.0, 20.0] {
+                let plan = only_the_first(plan(&rectangle(wall, 1000.0), joints));
+                assert_eq!(lengths(&plan), [wall]);
+            }
+        }
     }
 
     #[test]
@@ -720,8 +802,9 @@ mod tests {
 
     #[test]
     fn the_pieces_cover_the_walls_and_fit_in_their_bars() {
-        for step in 0..40 {
-            let size = 700.0 + f64::from(step) * 187.0;
+        for step in 0..80 {
+            let size = 700.0 + f64::from(step / 2) * 187.0;
+            let joint_cut = [JointCut::Straight, JointCut::Overlapping][step as usize % 2];
             let room = [
                 (0.0, 0.0),
                 (size, 0.0),
@@ -735,7 +818,8 @@ mod tests {
                 PlinthJoints::WholeFirst,
                 PlinthJoints::Equal,
             ] {
-                let plan = plan(&room, joints);
+                let mut plan = plan(&room, joints);
+                plan.plinths.joint_cut = joint_cut;
                 let plinths = plan.plinths();
                 let covered: f64 = pieces(&plan).iter().map(PlinthPiece::back).sum();
                 let around: f64 = (0..5).map(|edge| plan.outline.edge_length(edge)).sum();

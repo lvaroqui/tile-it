@@ -277,6 +277,7 @@
     "thickness": 14.0,
     "saw": 5.0,
     "joints": "WholeFirst",
+    "joint_cut": "Overlapping",
     "min_length": 300.0
   }
 }

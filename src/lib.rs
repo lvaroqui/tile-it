@@ -16,7 +16,7 @@ mod versioned;
 pub use floor::Region;
 pub use geometry::{Point, Vector, crosses_box};
 pub use outline::{Corner, Edge, Orientation, Outline, Rotation};
-pub use plinths::{Bar, EndCut, PlinthJoints, PlinthPiece, PlinthSettings, Plinths};
+pub use plinths::{Bar, EndCut, JointCut, PlinthJoints, PlinthPiece, PlinthSettings, Plinths};
 pub use solver::{Conflict, Pin};
 pub use tiling::{
     CutPiece, CutTile, LaidTile, Layout, Measure, Offcuts, Offset, Pattern, PatternSettings, Tile,
