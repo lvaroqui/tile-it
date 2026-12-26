@@ -49,15 +49,16 @@ const CUT_TILE: egui::Color32 = egui::Color32::from_rgb(72, 68, 63);
 const TILE_BORDER: egui::Color32 = egui::Color32::from_gray(28);
 /// Tint of the pieces cut out of the same tile as the one under the pointer.
 const SAME_TILE: egui::Color32 = egui::Color32::from_rgba_premultiplied(32, 60, 90, 90);
-/// Largest size of the drawing of a tile and of where to cut it.
-const CUT_DRAWING_SIZE: egui::Vec2 = egui::vec2(360.0, 220.0);
+/// Largest size of the drawing of the tile under the pointer and of where to
+/// cut it.
+const CUT_TOOLTIP_SIZE: egui::Vec2 = egui::vec2(476.0, 296.0);
 /// Space around this drawing for the lengths.
 const CUT_DRAWING_MARGIN: egui::Vec2 = egui::vec2(58.0, 38.0);
 const LABEL: egui::Color32 = egui::Color32::from_gray(170);
 /// Color of the pins that hold.
 const PIN: egui::Color32 = egui::Color32::from_gray(240);
 const ICON_BACKGROUND: egui::Color32 = egui::Color32::from_gray(62);
-const HIGHLIGHT: egui::Color32 = egui::Color32::from_rgb(90, 170, 255);
+pub const HIGHLIGHT: egui::Color32 = egui::Color32::from_rgb(90, 170, 255);
 /// Color of the corners and edges whose pins are in conflict.
 const CONFLICT: egui::Color32 = egui::Color32::from_rgb(235, 85, 85);
 
@@ -403,7 +404,16 @@ impl Canvas {
 
     /// Show the tiles laid on the floor of a plan, with its outline in the
     /// background: nothing of it can be changed, and nothing tells of its pins.
-    pub fn show(&mut self, ui: &mut egui::Ui, plan: &FloorPlan, layout: &Layout) {
+    ///
+    /// `listed`: the tile to cut that is pointed at elsewhere, whose pieces are
+    /// highlighted.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        plan: &FloorPlan,
+        layout: &Layout,
+        listed: Option<&CutTile>,
+    ) {
         let outline = &plan.outline;
         let (canvas, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
@@ -424,7 +434,7 @@ impl Canvas {
         let pointed = (response.hover_pos())
             .filter(|_| !response.dragged())
             .and_then(|pointer| layout.cut_at(view.to_floor(pointer, canvas)));
-        if let Some((cut, _)) = pointed {
+        if let Some(cut) = pointed.map(|(cut, _)| cut).or(listed) {
             for piece in &cut.pieces {
                 highlight(&painter, view, canvas, layout.region(piece), HIGHLIGHT);
             }
@@ -462,17 +472,18 @@ impl Canvas {
             angle => angle,
         };
         for cut in &layout.cut {
-            let Some(number) = cut.number else {
-                continue;
-            };
-            for (position, piece) in cut.pieces.iter().enumerate() {
-                let name = piece_name(number, position);
+            for (piece, name) in cut.pieces.iter().zip(piece_names(cut)) {
                 name_piece(&painter, view, canvas, layout.region(piece), angle, name);
             }
         }
         if let Some((cut, piece)) = pointed {
             response.on_hover_ui_at_pointer(|ui| {
-                cut_drawing(ui, plan.tiling.tile, cut, piece);
+                let names = piece_names(cut).join(", ");
+                ui.label(match cut.pieces.len() {
+                    1 => format!("{names}, cut out of its own tile"),
+                    _ => format!("Cut out of the same tile: {names}"),
+                });
+                cut_drawing(ui, plan.tiling.tile, cut, Some(piece), CUT_TOOLTIP_SIZE);
             });
         }
     }
@@ -1264,9 +1275,18 @@ fn highlight(
     }
 }
 
-/// The name of a piece cut out of the same tile as others: the number of the
-/// tile, then a letter for the piece.
-fn piece_name(number: usize, piece: usize) -> String {
+/// The names of the pieces cut out of a tile: the number of the tile, then a
+/// letter for each piece when there are several.
+pub fn piece_names(cut: &CutTile) -> Vec<String> {
+    match cut.pieces.len() {
+        1 => vec![cut.number.to_string()],
+        count => (0..count)
+            .map(|piece| format!("{}{}", cut.number, letters(piece)))
+            .collect(),
+    }
+}
+
+fn letters(piece: usize) -> String {
     // After z comes aa, as for the columns of a spreadsheet.
     let mut letters = Vec::new();
     let mut left = piece + 1;
@@ -1275,8 +1295,7 @@ fn piece_name(number: usize, piece: usize) -> String {
         letters.push(char::from(b'a' + (left % 26) as u8));
         left /= 26;
     }
-    let letters: String = letters.iter().rev().collect();
-    format!("{number}{letters}")
+    letters.iter().rev().collect()
 }
 
 /// Write the name of a piece in it, turned by an angle in degrees, if it has
@@ -1338,22 +1357,20 @@ fn place_beside(
     })
 }
 
-/// Show where to cut the pieces of a tile, with the lengths to measure,
-/// `pointed` being the piece under the pointer.
-fn cut_drawing(ui: &mut egui::Ui, tile: Tile, cut: &CutTile, pointed: usize) {
-    let names: Vec<String> = match cut.number {
-        Some(number) => (0..cut.pieces.len())
-            .map(|piece| piece_name(number, piece))
-            .collect(),
-        None => Vec::new(),
-    };
-    ui.label(match names.is_empty() {
-        true => "Cut out of its own tile".to_owned(),
-        false => format!("Cut out of the same tile: {}", names.join(", ")),
-    });
-
-    let scale = (f64::from(CUT_DRAWING_SIZE.x) / tile.length)
-        .min(f64::from(CUT_DRAWING_SIZE.y) / tile.width);
+/// Show where to cut the pieces of a tile, with the lengths to measure, in a
+/// drawing of `max_size` at most.
+///
+/// `pointed`: the piece under the pointer, if any.
+pub fn cut_drawing(
+    ui: &mut egui::Ui,
+    tile: Tile,
+    cut: &CutTile,
+    pointed: Option<usize>,
+    max_size: egui::Vec2,
+) {
+    let names = piece_names(cut);
+    let available = (max_size - 2.0 * CUT_DRAWING_MARGIN).max(egui::Vec2::splat(1.0));
+    let scale = (f64::from(available.x) / tile.length).min(f64::from(available.y) / tile.width);
     let size = egui::vec2((tile.length * scale) as f32, (tile.width * scale) as f32);
     let (rect, _) = ui.allocate_exact_size(size + 2.0 * CUT_DRAWING_MARGIN, egui::Sense::hover());
     let view = View {
@@ -1362,7 +1379,8 @@ fn cut_drawing(ui: &mut egui::Ui, tile: Tile, cut: &CutTile, pointed: usize) {
     };
     let painter = ui.painter_at(rect);
     let whole = egui::Rect::from_center_size(rect.center(), size);
-    painter.rect_filled(whole, 0.0, BACKGROUND);
+    // Up to the lengths around the tile, which are in the colors of the canvas.
+    painter.rect_filled(rect, 2.0, BACKGROUND);
     let around = [
         whole.left_top(),
         whole.right_top(),
@@ -1381,18 +1399,15 @@ fn cut_drawing(ui: &mut egui::Ui, tile: Tile, cut: &CutTile, pointed: usize) {
         let mut mesh = egui::Mesh::default();
         fill(&mut mesh, view, rect, &piece.in_tile, CUT_TILE);
         painter.add(mesh);
-        if position != pointed {
+        if Some(position) != pointed {
             highlight(&painter, view, rect, &piece.in_tile, OUTLINE);
         }
     }
     // Last, for its border to be over the others.
-    highlight(
-        &painter,
-        view,
-        rect,
-        &cut.pieces[pointed].in_tile,
-        HIGHLIGHT,
-    );
+    if let Some(pointed) = pointed {
+        let region = &cut.pieces[pointed].in_tile;
+        highlight(&painter, view, rect, region, HIGHLIGHT);
+    }
 
     let mut taken: Vec<egui::Rect> = (cut.pieces.iter().zip(&names))
         .filter_map(|(piece, name)| {
@@ -1435,10 +1450,7 @@ fn cut_drawing(ui: &mut egui::Ui, tile: Tile, cut: &CutTile, pointed: usize) {
         let clear = place(&lines);
         // Over a line rather than not at all.
         let Some((center, beside)) = clear.or_else(|| place(&[])) else {
-            left_out.push(match names.get(position) {
-                Some(name) => format!("{name}: {length}"),
-                None => length,
-            });
+            left_out.push(format!("{}: {length}", names[position]));
             continue;
         };
         let at = egui::Rect::from_center_size(center, galley.size());
@@ -1906,10 +1918,8 @@ mod tests {
     }
 
     #[test]
-    fn pieces_are_named_by_their_tile_then_a_letter() {
-        assert_eq!(piece_name(1, 0), "1a");
-        assert_eq!(piece_name(12, 25), "12z");
-        assert_eq!(piece_name(12, 26), "12aa");
+    fn letters_go_on_after_z() {
+        assert_eq!([0, 1, 25, 26, 27].map(letters), ["a", "b", "z", "aa", "ab"]);
     }
 
     #[test]

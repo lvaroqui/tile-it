@@ -1,4 +1,5 @@
 mod canvas;
+mod cut_list;
 #[cfg(test)]
 mod testing;
 mod workspace;

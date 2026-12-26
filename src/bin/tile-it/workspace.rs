@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use tile_it::{FloorPlan, Layout, Pattern, Rotation, Tiling};
 
 use crate::canvas::Canvas;
+use crate::cut_list;
 
 pub const UNDO: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
@@ -27,7 +28,12 @@ pub enum Section {
     RoomShape,
     /// The tiling of the floor, over an outline that is only shown.
     Tiling,
+    /// The tiles to cut, beside the floor.
+    CutList,
 }
+
+/// Width of the list of the tiles to cut, until it is resized.
+const CUT_LIST_WIDTH: f32 = 440.0;
 
 /// Largest gap between the flooring and the edges that can be asked for, in
 /// millimeters.
@@ -179,6 +185,7 @@ impl Workspace {
         for (tab, title) in [
             (Section::RoomShape, "Room shape"),
             (Section::Tiling, "Tiling"),
+            (Section::CutList, "Cut list"),
         ] {
             let unfolded = self.tab == tab;
             let header = egui::Button::new(egui::RichText::new(title).strong())
@@ -218,6 +225,23 @@ impl Workspace {
                 });
             }
             Section::Tiling => self.tiling_ui(ui),
+            Section::CutList => {
+                let layout = self.layout.of(&self.plan);
+                let pieces: usize = layout.cut.iter().map(|cut| cut.pieces.len()).sum();
+                egui::Grid::new("cut list").num_columns(2).show(ui, |ui| {
+                    for (name, count) in [
+                        ("Tiles to cut", layout.cut.len()),
+                        ("Pieces", pieces),
+                        ("Tiles left whole", layout.whole_count()),
+                    ] {
+                        ui.label(name);
+                        ui.label(count.to_string());
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(4.0);
+                ui.weak("Point at a tile of the list to see where its pieces go.");
+            }
         }
     }
 
@@ -386,7 +410,16 @@ impl Workspace {
             }
             Section::Tiling => {
                 let layout = self.layout.of(&self.plan);
-                self.canvas.show(ui, &self.plan, layout);
+                self.canvas.show(ui, &self.plan, layout, None);
+            }
+            Section::CutList => {
+                let layout = self.layout.of(&self.plan);
+                let list = egui::Panel::left("cut_list")
+                    .default_size(CUT_LIST_WIDTH)
+                    .show(ui, |ui| cut_list::show(ui, self.plan.tiling.tile, layout));
+                let listed = list.inner.map(|index| &layout.cut[index]);
+                egui::CentralPanel::no_frame()
+                    .show(ui, |ui| self.canvas.show(ui, &self.plan, layout, listed));
             }
         }
 
@@ -591,10 +624,11 @@ mod tests {
             let middle = region.place_for(1.0, 1.0, 0.0).unwrap();
             (state.workspace.canvas).point_on_screen(middle, state.rect)
         };
-        let cut = |numbered: bool| {
+        let cut = |is_shared: bool| {
             let mut cut = layout.cut.iter();
-            cut.find(|cut| cut.number.is_some() == numbered).unwrap()
+            cut.find(|cut| (cut.pieces.len() > 1) == is_shared).unwrap()
         };
+        let names = crate::canvas::piece_names(cut(true)).join(", ");
         let shared = at(layout.region(&cut(true).pieces[1]));
         let alone = at(layout.region(&cut(false).pieces[0]));
         let whole = layout.tiles.iter().find(|tile| !tile.is_cut).unwrap();
@@ -608,9 +642,40 @@ mod tests {
             tested.event(egui::Event::PointerMoved(pos));
             tested.run_steps(60);
             let shown = |text: &str| tested.query_by_label_contains(text).is_some();
-            assert_eq!(shown("same tile: 1a, 1b"), is_shared);
+            assert_eq!(shown(&format!("same tile: {names}")), is_shared);
             assert_eq!(shown("its own tile"), is_alone);
         }
+    }
+
+    #[test]
+    fn the_cut_list_goes_through_all_the_tiles_to_cut() {
+        let mut tested = tiling_tab();
+        choose_pattern(&mut tested, "Offset");
+        choose(&mut tested, "Cut list");
+        tested.run_steps(20);
+        let workspace = &mut tested.state_mut().workspace;
+        assert_eq!(workspace.section(), Section::CutList);
+        let layout = workspace.layout.of(&workspace.plan);
+        let first = cut_list::title(&layout.cut[0]);
+        let last = cut_list::title(layout.cut.last().unwrap());
+        assert!(tested.query_by_label(&first).is_some());
+        assert!(tested.query_by_label(&last).is_none());
+
+        let over_the_list = tested.get_by_label(&first).rect().center();
+        tested.event(egui::Event::PointerMoved(over_the_list));
+        for _ in 0..20 {
+            tested.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -1000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            });
+            tested.run_steps(10);
+        }
+        assert!(tested.query_by_label(&last).is_some());
+        // Nothing of the plan changed.
+        assert_eq!(steps(&tested), 1);
     }
 
     fn choose_pattern(tested: &mut Tested, name: &str) {

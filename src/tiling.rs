@@ -247,8 +247,8 @@ pub struct Layout {
 /// A tile to cut.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CutTile {
-    /// From one, and only for the tiles that several pieces are cut out of.
-    pub number: Option<usize>,
+    /// From one, in the order of the tiles to cut.
+    pub number: usize,
     /// In the order they are laid: along each row, one row after another.
     pub pieces: Vec<CutPiece>,
 }
@@ -772,10 +772,9 @@ impl FloorPlan {
             pieces.sort_by_key(|piece| piece.laid);
         }
         cut_tiles.sort_by_key(|pieces| pieces[0].laid);
-        let mut numbers = 1..;
-        let cut = (cut_tiles.into_iter())
-            .map(|pieces| CutTile {
-                number: (pieces.len() > 1).then(|| numbers.next()).flatten(),
+        let cut = (cut_tiles.into_iter().enumerate())
+            .map(|(index, pieces)| CutTile {
+                number: index + 1,
                 pieces: (pieces.into_iter())
                     .map(|piece| piece.into_cut(tile, &frame))
                     .collect(),
@@ -1077,12 +1076,7 @@ mod tests {
         assert!((layout.cut.iter()).all(|cut| cut.pieces.is_sorted_by_key(laid)));
         assert!((layout.cut.iter()).is_sorted_by_key(|cut| laid(&cut.pieces[0])));
         assert_eq!(layout.needed, layout.whole_count() + layout.cut.len());
-        // Only the tiles that several pieces are cut out of have a number.
-        let (shared, alone): (Vec<_>, Vec<_>) =
-            (layout.cut.iter()).partition(|cut| cut.pieces.len() > 1);
-        assert!(!alone.is_empty() && alone.iter().all(|cut| cut.number.is_none()));
-        let numbers: Vec<_> = shared.iter().filter_map(|cut| cut.number).collect();
-        assert_eq!(numbers, (1..=shared.len()).collect::<Vec<_>>());
+        assert!((layout.cut.iter().zip(1..)).all(|(cut, number)| cut.number == number));
     }
 
     #[test]

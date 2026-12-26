@@ -338,11 +338,11 @@ mod tests {
         let first: Vec<f64> = rows.iter().map(|row| row[0].1.round()).collect();
         assert_eq!(first, [400.0, 200.0, 400.0, 200.0]);
         // The end of a row and the start of the next one are the same tile.
-        let numbered: Vec<_> = (layout.cut.iter())
-            .filter(|cut| cut.number.is_some())
+        let shared: Vec<_> = (layout.cut.iter())
+            .filter(|cut| cut.pieces.len() > 1)
             .collect();
-        assert_eq!(numbered.len(), 2);
-        for cut in numbered {
+        assert_eq!(shared.len(), 2);
+        for cut in shared {
             let [end, start] = &cut.pieces[..] else {
                 panic!("{cut:?}");
             };
@@ -418,7 +418,7 @@ mod tests {
         plan.tiling.saw = 3.0;
         let layout = plan.layout();
         let shared = (layout.cut.iter())
-            .find(|cut| cut.number.is_some())
+            .find(|cut| cut.pieces.len() > 1)
             .unwrap();
         let [end, start] = &shared.pieces[..] else {
             panic!("{shared:?}");
