@@ -9,6 +9,10 @@ use crate::geometry::Point;
 /// Offcuts shorter than this many millimeters are dust.
 const SHORTEST_OFFCUT: f64 = 1.0;
 
+/// How far the joints stay from the edges of the room the floor goes past, in
+/// millimeters along the rows: rooms are not exactly as drawn.
+const OVERRUN_MARGIN: f64 = 20.0;
+
 /// Missing the targets by less than this over a whole floor, as measured by
 /// [`Rules::shortfall`], is not worth a tile: it is about a millimeter out of
 /// 300.
@@ -21,6 +25,9 @@ pub(super) struct Rules {
     pub saw: f64,
     /// What is cut off the first tile of the first row, when it is imposed.
     pub length_cut: f64,
+    /// The edges of the room the floor goes past, which joints should not
+    /// cross.
+    pub overrun: Vec<(Point, Point)>,
     pub targets: Offcuts,
 }
 
@@ -36,6 +43,8 @@ struct Offcut {
 struct Cost {
     /// How far from the targets it is, zero when they are met.
     shortfall: f64,
+    /// How many joints cross an edge of the room, or nearly.
+    crossings: usize,
     /// How many new tiles it takes.
     opened: usize,
     /// How many ends of the rows are not a whole tile.
@@ -53,13 +62,14 @@ enum Saving {
 }
 
 impl Cost {
-    /// The targets come first, then the tiles, then what to save.
+    /// The targets come first, then the crossings, the tiles, and what to save.
     fn compare(&self, other: &Self, saving: Saving) -> Ordering {
         let rounded = |value: f64, unit: f64| (value / unit).round();
         let cuts = self.cut_ends.cmp(&other.cut_ends);
         let waste = rounded(self.waste, 0.01).total_cmp(&rounded(other.waste, 0.01));
         rounded(self.shortfall, 1e-6)
             .total_cmp(&rounded(other.shortfall, 1e-6))
+            .then(self.crossings.cmp(&other.crossings))
             .then(self.opened.cmp(&other.opened))
             .then(match saving {
                 Saving::Cuts => cuts.then(waste),
@@ -69,6 +79,7 @@ impl Cost {
 
     fn add(&mut self, other: &Self) {
         self.shortfall += other.shortfall;
+        self.crossings += other.crossings;
         self.opened += other.opened;
         self.cut_ends += other.cut_ends;
         self.waste += other.waste;
@@ -190,6 +201,29 @@ impl Rules {
         starts
     }
 
+    /// Where the joints of a row would cross an edge the floor goes past, or
+    /// nearly: from where to where along the row.
+    ///
+    /// `top`: where the row starts.
+    fn overruns(&self, top: f64) -> Vec<(f64, f64)> {
+        let (min, max) = (
+            top + NEGLIGIBLE_OVERLAP,
+            top + self.tile.width - NEGLIGIBLE_OVERLAP,
+        );
+        (self.overrun.iter())
+            .filter(|(start, end)| start.y.min(end.y) < max && start.y.max(end.y) > min)
+            .map(|&(start, end)| {
+                // The part of the edge in the row.
+                let at = |y: f64| start.x + (end.x - start.x) * (y - start.y) / (end.y - start.y);
+                let (from, to) = match start.y == end.y {
+                    true => (start.x, end.x),
+                    false => (at(start.y.clamp(min, max)), at(end.y.clamp(min, max))),
+                };
+                (from.min(to) - OVERRUN_MARGIN, from.max(to) + OVERRUN_MARGIN)
+            })
+            .collect()
+    }
+
     /// How many of the first and the last tile of a slice are cut.
     ///
     /// `top`: where its row starts.
@@ -212,6 +246,7 @@ impl Rules {
         (slice, top): (&RowFloor, f64),
         starts: &[f64],
         previous: &[f64],
+        overruns: &[(f64, f64)],
         offcuts: &[Offcut],
         saving: Saving,
     ) -> Choice {
@@ -246,6 +281,9 @@ impl Rules {
                 offcut: offcut.map(|(index, _)| index),
                 cost: Cost {
                     shortfall: self.shortfall(slice, start, &division, previous),
+                    crossings: (self.joints(slice, start))
+                        .filter(|&at| overruns.iter().any(|&(from, to)| at > from && at < to))
+                        .count(),
                     opened: division.tiles - usize::from(offcut.is_some()),
                     cut_ends: self.cut_ends(slice, top, start, &division),
                     waste,
@@ -297,6 +335,7 @@ fn place_saving(floor: &RowFloor, rules: &Rules, saving: Saving) -> (Vec<Placeme
     let mut previous: Vec<f64> = Vec::new();
     for row in steps(floor.min.y, floor.max.y, row_step) {
         let top = row as f64 * row_step;
+        let overruns = rules.overruns(top);
         let mut joints = Vec::new();
         for slice in floor.slices(top, tile.width) {
             let (from, to) = (slice.min.x, slice.max.x);
@@ -314,7 +353,7 @@ fn place_saving(floor: &RowFloor, rules: &Rules, saving: Saving) -> (Vec<Placeme
                 start,
                 offcut,
                 cost,
-            } = rules.choose((&slice, top), &starts, &around, &offcuts, saving);
+            } = rules.choose((&slice, top), &starts, &around, &overruns, &offcuts, saving);
             total.add(&cost);
             joints.extend(rules.joints(&slice, start));
 
@@ -466,6 +505,31 @@ mod tests {
         let room = [(10.0, 0.0), (1400.0, 0.0), (1400.0, 400.0), (0.0, 400.0)];
         let layout = plan(&room, 1000.0, 300.0, 0.0).layout();
         assert_eq!(layout.needed, 6);
+    }
+
+    #[test]
+    fn joints_do_not_cross_the_edges_the_floor_goes_past() {
+        // The second row goes 20 under a piece of furniture, from 500 to 1200.
+        let room = [
+            (0.0, 0.0),
+            (3000.0, 0.0),
+            (3000.0, 300.0),
+            (1200.0, 300.0),
+            (1200.0, 170.0),
+            (500.0, 170.0),
+            (500.0, 300.0),
+            (0.0, 300.0),
+        ];
+        let mut plan = plan(&room, 1000.0, 300.0, 200.0);
+        // Along a wall, nothing keeps the joints away.
+        let crosses = |plan: &FloorPlan| {
+            (rows(&plan.layout(), 3)[1].iter()).any(|piece| piece.1 > 481.0 && piece.1 < 1219.0)
+        };
+        assert!(crosses(&plan));
+        for corner in &mut plan.outline.corners[3..6] {
+            corner.edge.inset = Some(-20.0);
+        }
+        assert!(!crosses(&plan));
     }
 
     #[test]

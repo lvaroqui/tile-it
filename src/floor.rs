@@ -243,6 +243,13 @@ impl Outline {
         Some((next.end_at(next.start, &previous), inward))
     }
 
+    /// The edges the flooring goes past, as under a piece of furniture.
+    pub(crate) fn overrun_edges(&self, default_inset: f64) -> impl Iterator<Item = (Point, Point)> {
+        (self.moved_edges(default_inset).into_iter())
+            .filter(|edge| edge.inset < 0.0)
+            .map(|edge| (edge.start, edge.end))
+    }
+
     /// The edges with their insets. Those without a length have no direction,
     /// and are left out.
     fn moved_edges(&self, default_inset: f64) -> Vec<Moved> {

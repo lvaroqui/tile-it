@@ -130,6 +130,8 @@ struct Placement {
 impl PatternSettings {
     /// Where to put the tiles for them to cover the floor. Some may be out of
     /// it.
+    ///
+    /// `overrun`: the edges of the room the floor goes past.
     fn place(
         self,
         floor: &RowFloor,
@@ -137,6 +139,7 @@ impl PatternSettings {
         joint: f64,
         saw: f64,
         length_cut: f64,
+        overrun: Vec<(Point, Point)>,
     ) -> Vec<Placement> {
         let shifted = |shift: f64| {
             (shifted_rows(floor, tile, joint, shift).into_iter())
@@ -157,6 +160,7 @@ impl PatternSettings {
                     joint,
                     saw,
                     length_cut,
+                    overrun,
                     targets: self.offcuts,
                 },
             ),
@@ -752,11 +756,14 @@ impl FloorPlan {
         // The patterns start from the origin, so this moves any of them.
         let frame = Frame::new(start, inward, self.tiling.angle).moved_back(length_cut, width_cut);
         let floor = RowFloor::new(&floor, &frame);
+        let overrun = (self.outline.overrun_edges(self.default_inset))
+            .map(|(start, end)| (frame.to_rows(start), frame.to_rows(end)))
+            .collect();
         let mut tiles = Vec::new();
         let mut cut_pieces = Vec::new();
         let mut whole_count = 0;
         let pattern = self.tiling.pattern;
-        for placement in pattern.place(&floor, tile, joint, saw, length_cut) {
+        for placement in pattern.place(&floor, tile, joint, saw, length_cut, overrun) {
             let cut_to = placement.slice.as_deref().unwrap_or(&floor);
             let Some(laid) = cut_to.cut(placement.at, tile, &frame) else {
                 continue;
