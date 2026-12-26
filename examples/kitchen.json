@@ -29,7 +29,8 @@
         },
         "edge": {
           "length": 1680.0,
-          "orientation": "Vertical"
+          "orientation": "Vertical",
+          "plinth": false
         }
       },
       {
@@ -270,5 +271,12 @@
         "min_spacing": 400.0
       }
     }
+  },
+  "plinths": {
+    "length": 2400.0,
+    "thickness": 14.0,
+    "saw": 5.0,
+    "joints": "WholeFirst",
+    "min_length": 300.0
   }
 }

@@ -8,6 +8,7 @@ mod floor;
 mod geometry;
 pub mod legacy;
 mod outline;
+mod plinths;
 mod solver;
 mod tiling;
 mod versioned;
@@ -15,6 +16,7 @@ mod versioned;
 pub use floor::Region;
 pub use geometry::{Point, Vector, crosses_box};
 pub use outline::{Corner, Edge, Orientation, Outline, Rotation};
+pub use plinths::{Bar, EndCut, PlinthJoints, PlinthPiece, PlinthSettings, Plinths};
 pub use solver::{Conflict, Pin};
 pub use tiling::{
     CutPiece, CutTile, LaidTile, Layout, Measure, Offcuts, Offset, Pattern, PatternSettings, Tile,
@@ -47,6 +49,8 @@ pub struct FloorPlan {
     pub default_inset: f64,
     #[serde(default)]
     pub tiling: Tiling,
+    #[serde(default)]
+    pub plinths: PlinthSettings,
 }
 
 fn is_zero(value: &f64) -> bool {
@@ -76,6 +80,7 @@ impl FloorPlan {
             outline: Outline { corners },
             default_inset: 0.0,
             tiling: Tiling::default(),
+            plinths: PlinthSettings::default(),
         }
     }
 
@@ -169,6 +174,7 @@ mod tests {
             outline: Outline { corners },
             default_inset: 0.0,
             tiling: Tiling::default(),
+            plinths: PlinthSettings::default(),
         };
         assert_eq!(FloorPlan::from_json(json).unwrap(), expected);
     }

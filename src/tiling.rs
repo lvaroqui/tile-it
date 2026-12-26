@@ -8,7 +8,7 @@ use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::float::single::SingleFloatOverlay;
 use serde::{Deserialize, Serialize};
 
-use crate::geometry::{Point, Vector, crosses_box, encloses, signed_area};
+use crate::geometry::{Point, Vector, crosses_box, distance_to_segment, encloses, signed_area};
 use crate::{FloorPlan, Region, Rotation};
 
 mod offcuts;
@@ -675,18 +675,6 @@ impl Piece {
     }
 }
 
-fn distance_to_segment(point: Point, start: Point, end: Point) -> f64 {
-    let along = end - start;
-    let ratio = (point - start).dot(along) / along.dot(along);
-    // A segment without length has no direction to project on.
-    let ratio = if ratio.is_finite() {
-        ratio.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    point.distance(start + along * ratio)
-}
-
 /// The pieces to cut out of each tile, with a saw of a given width.
 ///
 /// The pieces that the pattern cuts out of the same tile come first. Then each
@@ -815,6 +803,7 @@ mod tests {
                 tile: Tile { length, width },
                 ..Tiling::default()
             },
+            ..FloorPlan::default()
         }
     }
 

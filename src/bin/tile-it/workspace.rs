@@ -5,10 +5,14 @@ use std::ops::RangeInclusive;
 use eframe::egui;
 use history_tree::History;
 use serde::{Deserialize, Serialize};
-use tile_it::{FloorPlan, Layout, Pattern, Rotation, Tiling};
+use tile_it::{
+    FloorPlan, Layout, Pattern, PlinthJoints, PlinthPiece, PlinthSettings, Plinths, Rotation,
+    Tiling,
+};
 
 use crate::canvas::Canvas;
 use crate::cut_list;
+use crate::plinth_list;
 
 pub const UNDO: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
@@ -30,9 +34,11 @@ pub enum Section {
     Tiling,
     /// The tiles to cut, beside the floor.
     CutList,
+    /// The plinths along the walls, and the bars to cut them out of.
+    Plinths,
 }
 
-/// Width of the list of the tiles to cut, until it is resized.
+/// Width of the lists of what to cut, until they are resized.
 const CUT_LIST_WIDTH: f32 = 440.0;
 
 /// Largest gap between the flooring and the edges that can be asked for, in
@@ -59,16 +65,32 @@ fn millimeters(value: &mut f64, range: RangeInclusive<f64>, speed: f64) -> egui:
         .update_while_editing(false)
 }
 
-/// The tiles of the plan, kept as long as it does not change: there can be
-/// thousands to cut.
-#[derive(Default)]
-struct LayoutCache(Option<(FloorPlan, Layout)>);
+/// What is computed from a plan, and takes too long to be at each frame.
+trait Computed {
+    fn of(plan: &FloorPlan) -> Self;
+}
 
-impl LayoutCache {
-    fn of(&mut self, plan: &FloorPlan) -> &Layout {
-        self.0.take_if(|(laid, _)| laid != plan);
-        let (_, layout) = (self.0).get_or_insert_with(|| (plan.clone(), plan.layout()));
-        layout
+impl Computed for Layout {
+    fn of(plan: &FloorPlan) -> Self {
+        plan.layout()
+    }
+}
+
+impl Computed for Plinths {
+    fn of(plan: &FloorPlan) -> Self {
+        plan.plinths()
+    }
+}
+
+/// What was computed from the plan, kept as long as it does not change.
+#[derive(Default)]
+struct Cache<T>(Option<(FloorPlan, T)>);
+
+impl<T: Computed> Cache<T> {
+    fn of(&mut self, plan: &FloorPlan) -> &T {
+        self.0.take_if(|(from, _)| from != plan);
+        let (_, computed) = (self.0).get_or_insert_with(|| (plan.clone(), T::of(plan)));
+        computed
     }
 }
 
@@ -79,7 +101,8 @@ pub struct Workspace {
     plan: FloorPlan,
     history: History<FloorPlan>,
     canvas: Canvas,
-    layout: LayoutCache,
+    layout: Cache<Layout>,
+    plinths: Cache<Plinths>,
 }
 
 impl Workspace {
@@ -96,7 +119,8 @@ impl Workspace {
             plan,
             history,
             canvas: Canvas::default(),
-            layout: LayoutCache::default(),
+            layout: Cache::default(),
+            plinths: Cache::default(),
         }
     }
 
@@ -186,6 +210,7 @@ impl Workspace {
             (Section::RoomShape, "Room shape"),
             (Section::Tiling, "Tiling"),
             (Section::CutList, "Cut list"),
+            (Section::Plinths, "Plinths"),
         ] {
             let unfolded = self.tab == tab;
             let header = egui::Button::new(egui::RichText::new(title).strong())
@@ -242,6 +267,7 @@ impl Workspace {
                 ui.add_space(4.0);
                 ui.weak("Point at a tile of the list to see where its pieces go.");
             }
+            Section::Plinths => self.plinths_ui(ui),
         }
     }
 
@@ -382,6 +408,99 @@ impl Workspace {
         });
     }
 
+    /// The settings of the plinths, and how many bars they take.
+    fn plinths_ui(&mut self, ui: &mut egui::Ui) {
+        let group = |name: &str| {
+            egui::Grid::new(name)
+                .num_columns(2)
+                .min_col_width(TILING_NAMES_WIDTH)
+        };
+        let settings = &mut self.plan.plinths;
+        group("plinths").show(ui, |ui| {
+            let row = |ui: &mut egui::Ui, name: &str, help: &str, field: egui::DragValue<'_>| {
+                let name = ui.label(name).on_hover_text(help);
+                ui.add(field).labelled_by(name.id);
+                ui.end_row();
+            };
+            row(
+                ui,
+                "Bar length",
+                "Length of the plinths as they are sold",
+                millimeters(&mut settings.length, PlinthSettings::LENGTH_RANGE, 1.0),
+            );
+            row(
+                ui,
+                "Thickness",
+                "How far they come from the wall, for the mitres in the corners",
+                millimeters(
+                    &mut settings.thickness,
+                    PlinthSettings::THICKNESS_RANGE,
+                    0.1,
+                ),
+            );
+            row(
+                ui,
+                "Saw width",
+                "Lost between two pieces cut out of the same bar",
+                millimeters(&mut settings.saw, PlinthSettings::SAW_RANGE, 0.1),
+            );
+            let label = (ui.label("Joints")).on_hover_text(
+                "Where to join the plinths of a wall longer than a bar. \
+                 The fewest bars may take more joints, when this saves one",
+            );
+            let name = |joints: PlinthJoints| match joints {
+                PlinthJoints::FewestBars => "Fewest bars",
+                PlinthJoints::WholeFirst => "Whole bars first",
+                PlinthJoints::Equal => "Equal pieces",
+            };
+            egui::ComboBox::from_id_salt("joints")
+                .selected_text(name(settings.joints))
+                .show_ui(ui, |ui| {
+                    for choice in [
+                        PlinthJoints::FewestBars,
+                        PlinthJoints::WholeFirst,
+                        PlinthJoints::Equal,
+                    ] {
+                        ui.selectable_value(&mut settings.joints, choice, name(choice));
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+            ui.end_row();
+            // Equal pieces are never short.
+            if settings.joints != PlinthJoints::Equal {
+                row(
+                    ui,
+                    "Min length",
+                    "Of the pieces of a wall longer than a bar",
+                    millimeters(
+                        &mut settings.min_length,
+                        0.0..=*PlinthSettings::LENGTH_RANGE.end(),
+                        1.0,
+                    ),
+                );
+            }
+        });
+        ui.separator();
+
+        let plinths = self.plinths.of(&self.plan);
+        let pieces = || plinths.bars.iter().flat_map(|bar| &bar.pieces);
+        let along: f64 = pieces().map(PlinthPiece::back).sum();
+        group("bars").show(ui, |ui| {
+            ui.strong("Bars needed");
+            ui.strong(plinths.bars.len().to_string());
+            ui.end_row();
+            ui.label("Pieces");
+            ui.label(pieces().count().to_string());
+            ui.end_row();
+            ui.label("Walls");
+            ui.label(format!("{:.2} m", along / 1000.0));
+            ui.end_row();
+        });
+        ui.add_space(4.0);
+        ui.weak("The menu of an edge, in the room shape, tells if it has a plinth.");
+    }
+
     /// Show the canvas, and undo or redo on their shortcuts.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         // A gesture is not interrupted, and a text being typed has its own
@@ -416,6 +535,15 @@ impl Workspace {
                 let listed = list.inner.map(|index| &layout.cut[index]);
                 egui::CentralPanel::no_frame()
                     .show(ui, |ui| self.canvas.show(ui, &self.plan, layout, listed));
+            }
+            Section::Plinths => {
+                let plinths = self.plinths.of(&self.plan);
+                let list = egui::Panel::left("plinth_list")
+                    .default_size(CUT_LIST_WIDTH)
+                    .show(ui, |ui| plinth_list::show(ui, &self.plan.plinths, plinths));
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    (self.canvas).show_plinths(ui, &self.plan, plinths, list.inner);
+                });
             }
         }
 
@@ -672,6 +800,57 @@ mod tests {
         assert!(tested.query_by_label(&last).is_some());
         // Nothing of the plan changed.
         assert_eq!(steps(&tested), 1);
+    }
+
+    #[test]
+    fn the_plinths_are_listed_and_told_about_on_the_plan() {
+        let mut tested = tiling_tab();
+        choose(&mut tested, "Plinths");
+        tested.run_steps(20);
+        let state = tested.state_mut();
+        assert_eq!(state.workspace.section(), Section::Plinths);
+        let plinths = state.workspace.plinths.of(&state.workspace.plan);
+        let titles: Vec<String> = plinths.bars.iter().map(plinth_list::title).collect();
+        let piece = plinths.bars[0].pieces[0];
+        let middle = piece.start + (piece.end - piece.start) * 0.5;
+        let count = |tested: &Tested, title: &str| tested.query_all_by_label(title).count();
+        assert_eq!(count(&tested, &titles[0]), 1);
+
+        // The canvas is beside the list.
+        let list = tested.get_by_label(&titles[0]).rect();
+        let state = tested.state();
+        let canvas = state.rect.with_min_x(state.rect.left() + CUT_LIST_WIDTH);
+        assert!(canvas.left() > list.right());
+        let at = state.workspace.canvas.point_on_screen(middle, canvas);
+        tested.event(egui::Event::PointerMoved(at));
+        tested.run_steps(60);
+        assert_eq!(count(&tested, &titles[0]), 2);
+        assert_eq!(steps(&tested), 0);
+
+        // From close, up to the front of the plinth.
+        for _ in 0..12 {
+            tested.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 60.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            });
+            tested.run_steps(5);
+        }
+        let state = tested.state();
+        let on_screen = |across: f64| {
+            let point = middle + piece.inward * across;
+            state.workspace.canvas.point_on_screen(point, canvas)
+        };
+        let (front, beyond) = (on_screen(14.0), on_screen(30.0));
+        // Further from the wall than what makes up for a thin plinth.
+        assert!(front.distance(on_screen(0.0)) > 15.0);
+        for (at, expected) in [(front, 2), (beyond, 1)] {
+            tested.event(egui::Event::PointerMoved(at));
+            tested.run_steps(60);
+            assert_eq!(count(&tested, &titles[0]), expected);
+        }
     }
 
     fn choose_pattern(tested: &mut Tested, name: &str) {

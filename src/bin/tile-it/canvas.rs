@@ -2,9 +2,11 @@
 
 use eframe::egui;
 use tile_it::{
-    CutTile, Edge, FloorPlan, Layout, Orientation, Outline, Pin, Point, Region, Tile, Vector,
-    crosses_box,
+    CutTile, Edge, FloorPlan, Layout, Orientation, Outline, Pin, Plinths, Point, Region, Tile,
+    Vector, crosses_box,
 };
+
+use crate::plinth_list;
 
 /// Space kept free around the outline when fitting it to the canvas.
 const MARGIN: f32 = 48.0;
@@ -25,30 +27,34 @@ const GRID_MIN_SPACING: f64 = 8.0;
 const GRID_MAJOR_EVERY: i64 = 10;
 
 // The canvas keeps its own dark palette whatever the theme of the app.
-const BACKGROUND: egui::Color32 = egui::Color32::from_gray(34);
+pub const BACKGROUND: egui::Color32 = egui::Color32::from_gray(34);
 const GRID_MINOR: egui::Color32 = egui::Color32::from_gray(41);
 const GRID_MAJOR: egui::Color32 = egui::Color32::from_gray(50);
-const OUTLINE: egui::Color32 = egui::Color32::from_gray(215);
+pub const OUTLINE: egui::Color32 = egui::Color32::from_gray(215);
 /// Color of an edge whose length and direction are both set by the pins: a
 /// muted green, to tell it apart without drawing the eye.
 const CONSTRAINED: egui::Color32 = egui::Color32::from_rgb(140, 190, 160);
 /// Tint of the surface the flooring covers, over the background and the grid.
 const FLOOR: egui::Color32 = egui::Color32::from_rgba_premultiplied(14, 14, 12, 14);
 /// Color of the border of the floor, where it is not the outline.
-const FLOOR_BORDER: egui::Color32 = egui::Color32::from_gray(120);
+pub const FLOOR_BORDER: egui::Color32 = egui::Color32::from_gray(120);
 /// Lengths of the dashes of the border of the floor and of the gaps between
 /// them, on screen.
-const FLOOR_DASHES: (f32, f32) = (6.0, 4.0);
+pub const FLOOR_DASHES: (f32, f32) = (6.0, 4.0);
 /// Color of the outline of the room over the tiles, where it only tells how far
 /// the walls are.
 const FAINT_OUTLINE: egui::Color32 = egui::Color32::from_gray(130);
 /// Distance between the dots of this outline, and their radius, on screen.
 const OUTLINE_DOTS: (f32, f32) = (5.0, 0.8);
 const WHOLE_TILE: egui::Color32 = egui::Color32::from_rgb(104, 94, 80);
-const CUT_TILE: egui::Color32 = egui::Color32::from_rgb(72, 68, 63);
+pub const CUT_TILE: egui::Color32 = egui::Color32::from_rgb(72, 68, 63);
 const TILE_BORDER: egui::Color32 = egui::Color32::from_gray(28);
+const PLINTH: egui::Color32 = egui::Color32::from_rgb(200, 165, 115);
+/// How close to a plinth the pointer is over it, on screen: from far, they are
+/// too thin to point at.
+const PLINTH_GRAB_DISTANCE: f64 = 4.0;
 /// Tint of the pieces cut out of the same tile as the one under the pointer.
-const SAME_TILE: egui::Color32 = egui::Color32::from_rgba_premultiplied(32, 60, 90, 90);
+pub const SAME_TILE: egui::Color32 = egui::Color32::from_rgba_premultiplied(32, 60, 90, 90);
 /// Largest size of the drawing of the tile under the pointer and of where to
 /// cut it.
 const CUT_TOOLTIP_SIZE: egui::Vec2 = egui::vec2(476.0, 296.0);
@@ -56,13 +62,13 @@ const CUT_TOOLTIP_SIZE: egui::Vec2 = egui::vec2(476.0, 296.0);
 const CUT_DRAWING_MARGIN: egui::Vec2 = egui::vec2(58.0, 38.0);
 const LABEL: egui::Color32 = egui::Color32::from_gray(170);
 /// Color of the pins that hold.
-const PIN: egui::Color32 = egui::Color32::from_gray(240);
+pub const PIN: egui::Color32 = egui::Color32::from_gray(240);
 const ICON_BACKGROUND: egui::Color32 = egui::Color32::from_gray(62);
 pub const HIGHLIGHT: egui::Color32 = egui::Color32::from_rgb(90, 170, 255);
 /// Color of the corners and edges whose pins are in conflict.
 const CONFLICT: egui::Color32 = egui::Color32::from_rgb(235, 85, 85);
 
-const LABEL_FONT_SIZE: f32 = 13.0;
+pub const LABEL_FONT_SIZE: f32 = 13.0;
 /// Side of the icon of a pin.
 const ICON_SIZE: f32 = 14.0;
 const ICON_GAP: f32 = 4.0;
@@ -415,21 +421,9 @@ impl Canvas {
         listed: Option<&CutTile>,
     ) {
         let outline = &plan.outline;
-        let (canvas, response) =
-            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
-        self.cancel();
-        if response.double_clicked() {
-            self.zoom_to_fit();
-        }
-        self.fit_view(outline, canvas);
-        self.pan_and_zoom(ui, &response, canvas);
-        let view = self.view;
-
-        let painter = ui.painter_at(canvas);
-        painter.rect_filled(canvas, 0.0, BACKGROUND);
-        grid(&painter, view, canvas);
         let floor = plan.floor();
-        fill_floor(&painter, view, canvas, &floor);
+        let (response, painter) = self.backdrop(ui, outline, &floor);
+        let (canvas, view) = (response.rect, self.view);
         tiles(&painter, view, canvas, layout);
         let pointed = (response.hover_pos())
             .filter(|_| !response.dragged())
@@ -484,6 +478,112 @@ impl Canvas {
                     _ => format!("Cut out of the same tile: {names}"),
                 });
                 cut_drawing(ui, plan.tiling.tile, cut, Some(piece), CUT_TOOLTIP_SIZE);
+            });
+        }
+    }
+
+    /// Start showing a plan that cannot be changed: only the view can. Draws
+    /// its floor, for the rest to go over.
+    fn backdrop(
+        &mut self,
+        ui: &mut egui::Ui,
+        outline: &Outline,
+        floor: &[Region],
+    ) -> (egui::Response, egui::Painter) {
+        let (canvas, response) =
+            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        self.cancel();
+        if response.double_clicked() {
+            self.zoom_to_fit();
+        }
+        self.fit_view(outline, canvas);
+        self.pan_and_zoom(ui, &response, canvas);
+
+        let painter = ui.painter_at(canvas);
+        painter.rect_filled(canvas, 0.0, BACKGROUND);
+        grid(&painter, self.view, canvas);
+        fill_floor(&painter, self.view, canvas, floor);
+        (response, painter)
+    }
+
+    /// Show the plinths along the outline of a plan, which cannot be changed.
+    ///
+    /// `listed`: the index of the bar that is pointed at elsewhere, whose
+    /// pieces are highlighted.
+    pub fn show_plinths(
+        &mut self,
+        ui: &mut egui::Ui,
+        plan: &FloorPlan,
+        plinths: &Plinths,
+        listed: Option<usize>,
+    ) {
+        let outline = &plan.outline;
+        let (response, painter) = self.backdrop(ui, outline, &plan.floor());
+        let (canvas, view) = (response.rect, self.view);
+        let corners: Vec<Point> = (outline.corners.iter())
+            .map(|corner| corner.position)
+            .collect();
+        for ends in closed_path(view, canvas, &corners).windows(2) {
+            painter.line_segment([ends[0], ends[1]], (1.0, FAINT_OUTLINE));
+        }
+
+        let pieces = || {
+            let bars = plinths.bars.iter().enumerate();
+            bars.flat_map(|(bar, cut)| (0..cut.pieces.len()).map(move |piece| (bar, piece)))
+        };
+        let reach = PLINTH_GRAB_DISTANCE / view.scale;
+        let pointed = (response.hover_pos())
+            .filter(|_| !response.dragged())
+            .and_then(|pointer| {
+                let pointer = view.to_floor(pointer, canvas);
+                pieces()
+                    .map(|(bar, piece)| {
+                        let distance = plinths.bars[bar].pieces[piece].distance(pointer);
+                        (distance, bar, piece)
+                    })
+                    .filter(|&(distance, ..)| distance < reach)
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+            })
+            .map(|(_, bar, piece)| (bar, piece));
+        let highlighted = pointed.map(|(bar, _)| bar).or(listed);
+        for (index, bar) in plinths.bars.iter().enumerate() {
+            let color = match highlighted == Some(index) {
+                true => HIGHLIGHT,
+                false => PLINTH,
+            };
+            for (piece, name) in bar.pieces.iter().zip(plinth_list::piece_names(bar)) {
+                let corners = piece.corners().map(|corner| view.to_screen(corner, canvas));
+                painter.add(egui::Shape::convex_polygon(
+                    corners.to_vec(),
+                    color,
+                    egui::Stroke::NONE,
+                ));
+                // Only the cuts are outlined: from far, borders would hide the
+                // plinths.
+                let [start, end, front_end, front_start] = corners;
+                for cut in [[start, front_start], [end, front_end]] {
+                    painter.line_segment(cut, (1.0, TILE_BORDER));
+                }
+
+                let font = egui::FontId::proportional(LABEL_FONT_SIZE);
+                let name = painter.layout_no_wrap(name, font, PIN);
+                let size = name.size();
+                if label_fits(end - start, size) {
+                    let inward = egui::vec2(piece.inward.x as f32, piece.inward.y as f32);
+                    let beside = (piece.thickness * view.scale) as f32
+                        + LABEL_PADDING
+                        + (size.x * inward.x.abs() + size.y * inward.y.abs()) / 2.0;
+                    let center = start + (end - start) / 2.0 + inward * beside;
+                    painter.galley(center - size / 2.0, name, PIN);
+                }
+            }
+        }
+        if let Some((bar, piece)) = pointed {
+            let bar = &plinths.bars[bar];
+            response.on_hover_ui_at_pointer(|ui| {
+                ui.label(plinth_list::title(bar));
+                let width = plinth_list::TOOLTIP_WIDTH;
+                plinth_list::bar_drawing(ui, &plan.plinths, bar, Some(piece), width);
             });
         }
     }
@@ -569,9 +669,13 @@ impl Canvas {
                 Some(Hit::Edge(_)) => {
                     let lock =
                         lock_status(corner.edge.length, outline.edge_length(index), millimeters);
+                    let plinth = match corner.edge.has_plinth() {
+                        true => "Has a plinth",
+                        false => "No plinth",
+                    };
                     match corner.edge.inset.map(inset_status) {
-                        Some(inset) => format!("{lock}\n{inset}"),
-                        None => lock,
+                        Some(inset) => format!("{lock}\n{inset}\n{plinth}"),
+                        None => format!("{lock}\n{plinth}"),
                     }
                 }
                 _ => lock_status(corner.angle, outline.corner_angle(index), degrees),
@@ -1206,11 +1310,11 @@ fn rounded(value: f64) -> String {
     }
 }
 
-fn millimeters(length: f64) -> String {
+pub fn millimeters(length: f64) -> String {
     format!("{} mm", rounded(length))
 }
 
-fn degrees(angle: f64) -> String {
+pub fn degrees(angle: f64) -> String {
     format!("{}°", rounded(angle))
 }
 
@@ -1275,13 +1379,18 @@ fn highlight(
     }
 }
 
-/// The names of the pieces cut out of a tile: the number of the tile, then a
-/// letter for each piece when there are several.
+/// The names of the pieces cut out of a tile.
 pub fn piece_names(cut: &CutTile) -> Vec<String> {
-    match cut.pieces.len() {
-        1 => vec![cut.number.to_string()],
+    numbered_names(cut.number, cut.pieces.len())
+}
+
+/// The names of some pieces cut out of the same thing: its number, then a
+/// letter for each piece when there are several.
+pub fn numbered_names(number: usize, count: usize) -> Vec<String> {
+    match count {
+        1 => vec![number.to_string()],
         count => (0..count)
-            .map(|piece| format!("{}{}", cut.number, letters(piece)))
+            .map(|piece| format!("{number}{}", letters(piece)))
             .collect(),
     }
 }
@@ -1809,6 +1918,13 @@ fn edges_menu(ui: &mut egui::Ui, outline: &mut Outline, edges: &[usize]) -> Opti
     if ui.radio(is_under, "Goes under…").clicked() {
         return Some(Chosen::Edit(insets(true)));
     }
+    ui.separator();
+    let mut has_plinth = all(outline, &Edge::has_plinth);
+    if ui.checkbox(&mut has_plinth, "Plinth").clicked() {
+        for &edge in edges {
+            outline.corners[edge].edge.set_plinth(has_plinth);
+        }
+    }
     if !several {
         ui.separator();
         let shortcut = format!("{}+Click", ui.ctx().format_modifiers(egui::Modifiers::ALT));
@@ -2304,6 +2420,34 @@ mod tests {
         right_click(&mut tested, edges[2]);
         choose(&mut tested, "Default gap");
         assert_eq!(insets(&tested), [None; 6]);
+    }
+
+    #[test]
+    fn the_menu_sets_which_edges_have_a_plinth() {
+        let mut tested = canvas();
+        let edges: Vec<egui::Pos2> = (0..6).map(|index| on_edge(&tested, index)).collect();
+        let plinths = |tested: &Tested| -> Vec<bool> {
+            let corners = outline(tested).corners.iter();
+            corners.map(|corner| corner.edge.has_plinth()).collect()
+        };
+        tested.state_mut().outline.corners[2].edge.inset = Some(-50.0);
+        tested.run();
+        let by_default = [true, true, false, true, true, true];
+        assert_eq!(plinths(&tested), by_default);
+
+        // Not all of them have one: they all get it, then all lose it.
+        for expected in [true, false] {
+            click(&mut tested, edges[2], egui::PointerButton::Primary);
+            click_with(&mut tested, edges[3], ADD);
+            right_click(&mut tested, edges[3]);
+            choose(&mut tested, "Plinth");
+            // Closes the menu, and drops the selection.
+            press_key(&mut tested, egui::Key::Escape);
+            let mut all = by_default;
+            all[2] = expected;
+            all[3] = expected;
+            assert_eq!(plinths(&tested), all);
+        }
     }
 
     #[test]

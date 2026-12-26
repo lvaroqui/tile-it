@@ -62,6 +62,28 @@ pub struct Edge {
     /// This does not constrain the outline: see [`Outline::floor`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inset: Option<f64>,
+    /// Whether a plinth goes along this edge. `None` for what the flooring
+    /// tells: see [`Edge::has_plinth`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plinth: Option<bool>,
+}
+
+impl Edge {
+    /// Whether a plinth goes along this edge: by default, along those the
+    /// flooring does not go past, which are walls.
+    pub fn has_plinth(&self) -> bool {
+        self.plinth.unwrap_or_else(|| self.has_plinth_by_default())
+    }
+
+    fn has_plinth_by_default(&self) -> bool {
+        self.inset.is_none_or(|inset| inset >= 0.0)
+    }
+
+    /// Set whether a plinth goes along this edge. What is the default goes on
+    /// following the flooring.
+    pub fn set_plinth(&mut self, has_plinth: bool) {
+        self.plinth = (has_plinth != self.has_plinth_by_default()).then_some(has_plinth);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -412,6 +434,7 @@ mod tests {
                 length: Some(1.0),
                 orientation: Some(Orientation::Horizontal),
                 inset: Some(-50.0),
+                plinth: Some(true),
             };
         }
         outline

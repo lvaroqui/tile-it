@@ -415,6 +415,7 @@ mod tests {
                 },
                 ..Tiling::default()
             },
+            ..FloorPlan::default()
         }
     }
 

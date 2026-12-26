@@ -129,6 +129,18 @@ pub fn signed_area(points: &[Point]) -> f64 {
     doubled / 2.0
 }
 
+pub fn distance_to_segment(point: Point, start: Point, end: Point) -> f64 {
+    let along = end - start;
+    let ratio = (point - start).dot(along) / along.dot(along);
+    // A segment without length has no direction to project on.
+    let ratio = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    point.distance(start + along * ratio)
+}
+
 /// Where the line through `a` along `a_direction` meets the one through `b`
 /// along `b_direction`.
 ///
