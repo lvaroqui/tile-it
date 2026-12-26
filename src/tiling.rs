@@ -506,6 +506,14 @@ impl RowFloor {
         })
     }
 
+    /// Whether an edge of the floor goes through a tile.
+    fn crosses(&self, at: Point, tile: Tile) -> bool {
+        let margin = NEGLIGIBLE_OVERLAP;
+        let min = [at.x + margin, at.y + margin];
+        let max = [at.x + tile.length - margin, at.y + tile.width - margin];
+        (self.edges()).any(|(start, end)| crosses_box(start, end, min, max))
+    }
+
     /// Cut a tile to the floor. `None` when it is out of it.
     fn cut(&self, at: Point, tile: Tile, frame: &Frame) -> Option<LaidTile> {
         let end = Point::new(at.x + tile.length, at.y + tile.width);
@@ -519,10 +527,7 @@ impl RowFloor {
             is_cut: false,
         };
 
-        let margin = NEGLIGIBLE_OVERLAP;
-        let inner_min = [at.x + margin, at.y + margin];
-        let inner_max = [end.x - margin, end.y - margin];
-        if !(self.edges()).any(|(start, end)| crosses_box(start, end, inner_min, inner_max)) {
+        if !self.crosses(at, tile) {
             // All of the tile is on the same side of the edges of the floor.
             let center = Point::new((at.x + end.x) / 2.0, (at.y + end.y) / 2.0);
             return encloses(self.edges(), center).then(whole);

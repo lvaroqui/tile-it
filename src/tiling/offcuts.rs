@@ -9,6 +9,11 @@ use crate::geometry::Point;
 /// Offcuts shorter than this many millimeters are dust.
 const SHORTEST_OFFCUT: f64 = 1.0;
 
+/// Missing the targets by less than this over a whole floor, as measured by
+/// [`Rules::shortfall`], is not worth a tile: it is about a millimeter out of
+/// 300.
+const NEGLIGIBLE_SHORTFALL: f64 = 1e-5;
+
 /// What the rows are made with.
 pub(super) struct Rules {
     pub tile: Tile,
@@ -26,6 +31,50 @@ struct Offcut {
     from: usize,
 }
 
+/// What a way to lay some rows costs.
+#[derive(Clone, Copy, Default)]
+struct Cost {
+    /// How far from the targets it is, zero when they are met.
+    shortfall: f64,
+    /// How many new tiles it takes.
+    opened: usize,
+    /// How many ends of the rows are not a whole tile.
+    cut_ends: usize,
+    /// Length of tiles that nothing can be made of, in millimeters.
+    waste: f64,
+}
+
+/// What is saved first in each row, once the targets are met with as few new
+/// tiles as possible.
+#[derive(Clone, Copy)]
+enum Saving {
+    Cuts,
+    Waste,
+}
+
+impl Cost {
+    /// The targets come first, then the tiles, then what to save.
+    fn compare(&self, other: &Self, saving: Saving) -> Ordering {
+        let rounded = |value: f64, unit: f64| (value / unit).round();
+        let cuts = self.cut_ends.cmp(&other.cut_ends);
+        let waste = rounded(self.waste, 0.01).total_cmp(&rounded(other.waste, 0.01));
+        rounded(self.shortfall, 1e-6)
+            .total_cmp(&rounded(other.shortfall, 1e-6))
+            .then(self.opened.cmp(&other.opened))
+            .then(match saving {
+                Saving::Cuts => cuts.then(waste),
+                Saving::Waste => waste.then(cuts),
+            })
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.shortfall += other.shortfall;
+        self.opened += other.opened;
+        self.cut_ends += other.cut_ends;
+        self.waste += other.waste;
+    }
+}
+
 /// A way to lay a slice of a row.
 #[derive(Clone, Copy)]
 struct Choice {
@@ -34,23 +83,7 @@ struct Choice {
     start: f64,
     /// Index of the offcut to start with, instead of a new tile.
     offcut: Option<usize>,
-    /// How far from the targets it is, zero when they are met.
-    shortfall: f64,
-    /// How many new tiles it takes.
-    opened: usize,
-    /// Length of tiles that nothing can be made of, in millimeters.
-    waste: f64,
-}
-
-impl Choice {
-    /// The targets come first, then the tiles, then the waste.
-    fn compare(&self, other: &Self) -> Ordering {
-        let rounded = |value: f64, unit: f64| (value / unit).round();
-        rounded(self.shortfall, 1e-6)
-            .total_cmp(&rounded(other.shortfall, 1e-6))
-            .then(self.opened.cmp(&other.opened))
-            .then(rounded(self.waste, 0.01).total_cmp(&rounded(other.waste, 0.01)))
-    }
+    cost: Cost,
 }
 
 /// How a slice is divided by a given start.
@@ -157,13 +190,30 @@ impl Rules {
         starts
     }
 
+    /// How many of the first and the last tile of a slice are cut.
+    ///
+    /// `top`: where its row starts.
+    fn cut_ends(&self, slice: &RowFloor, top: f64, start: f64, division: &Division) -> usize {
+        let is_cut = |laid: f64, at: f64| {
+            laid < self.tile.length - NEGLIGIBLE_OVERLAP
+                || slice.crosses(Point::new(at, top), self.tile)
+        };
+        let first_at = slice.min.x + start - self.tile.length;
+        let last_at = first_at + (division.tiles - 1) as f64 * self.step();
+        usize::from(is_cut(division.first, first_at))
+            + usize::from(division.last.is_some_and(|last| is_cut(last, last_at)))
+    }
+
     /// The least bad way to lay a slice.
+    ///
+    /// `top`: where its row starts.
     fn choose(
         &self,
-        slice: &RowFloor,
+        (slice, top): (&RowFloor, f64),
         starts: &[f64],
         previous: &[f64],
         offcuts: &[Offcut],
+        saving: Saving,
     ) -> Choice {
         let width = slice.max.x - slice.min.x;
         let length = self.tile.length;
@@ -194,13 +244,16 @@ impl Rules {
             Choice {
                 start,
                 offcut: offcut.map(|(index, _)| index),
-                shortfall: self.shortfall(slice, start, &division, previous),
-                opened: division.tiles - usize::from(offcut.is_some()),
-                waste,
+                cost: Cost {
+                    shortfall: self.shortfall(slice, start, &division, previous),
+                    opened: division.tiles - usize::from(offcut.is_some()),
+                    cut_ends: self.cut_ends(slice, top, start, &division),
+                    waste,
+                },
             }
         };
         (starts.iter().map(choice))
-            .min_by(Choice::compare)
+            .min_by(|a, b| a.cost.compare(&b.cost, saving))
             .expect("there is always a start to try")
     }
 
@@ -219,7 +272,24 @@ impl Rules {
 /// Lay each row, in as many slices as it has parts of floor apart from each
 /// other, starting each slice with an offcut of the previous ones when that is
 /// the least bad choice.
+///
+/// Whole tiles at the ends of the rows save cuts, but leave no offcut to start
+/// another row with. Whether this takes more tiles in the end only shows once
+/// all the rows are laid, so both ways are tried.
 pub(super) fn place(floor: &RowFloor, rules: &Rules) -> Vec<Placement> {
+    let (fewer_cuts, mut cost) = place_saving(floor, rules, Saving::Cuts);
+    let (less_waste, mut other_cost) = place_saving(floor, rules, Saving::Waste);
+    for cost in [&mut cost, &mut other_cost] {
+        cost.shortfall = (cost.shortfall / NEGLIGIBLE_SHORTFALL).round() * NEGLIGIBLE_SHORTFALL;
+    }
+    match cost.compare(&other_cost, Saving::Cuts) {
+        Ordering::Greater => less_waste,
+        _ => fewer_cuts,
+    }
+}
+
+fn place_saving(floor: &RowFloor, rules: &Rules, saving: Saving) -> (Vec<Placement>, Cost) {
+    let mut total = Cost::default();
     let (tile, step) = (rules.tile, rules.step());
     let row_step = tile.width + rules.joint;
     let mut placements: Vec<Placement> = Vec::new();
@@ -240,7 +310,12 @@ pub(super) fn place(floor: &RowFloor, rules: &Rules) -> Vec<Placement> {
                 true => vec![rules.imposed_start(&slice)],
                 false => rules.starts(to - from, &offcuts),
             };
-            let Choice { start, offcut, .. } = rules.choose(&slice, &starts, &around, &offcuts);
+            let Choice {
+                start,
+                offcut,
+                cost,
+            } = rules.choose((&slice, top), &starts, &around, &offcuts, saving);
+            total.add(&cost);
             joints.extend(rules.joints(&slice, start));
 
             let first = placements.len();
@@ -271,7 +346,7 @@ pub(super) fn place(floor: &RowFloor, rules: &Rules) -> Vec<Placement> {
         joints.sort_by(f64::total_cmp);
         previous = joints;
     }
-    placements
+    (placements, total)
 }
 
 #[cfg(test)]
@@ -371,6 +446,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_row_ends_with_a_whole_tile_when_it_can() {
+        // The left wall leans, so that the start of each row is always cut.
+        let room = [(300.0, 0.0), (2790.0, 0.0), (2790.0, 300.0), (0.0, 300.0)];
+        let layout = plan(&room, 1000.0, 300.0, 0.0).layout();
+        for row in rows(&layout, 3) {
+            let (start, end) = row[row.len() - 1];
+            assert_eq!((start.round(), end.round()), (1790.0, 2790.0), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn whole_tiles_at_the_ends_do_not_take_more_tiles() {
+        // Ending all the rows with a whole tile would start each of them with a
+        // new one, whose other half is lost.
+        let room = [(10.0, 0.0), (1400.0, 0.0), (1400.0, 400.0), (0.0, 400.0)];
+        let layout = plan(&room, 1000.0, 300.0, 0.0).layout();
+        assert_eq!(layout.needed, 6);
     }
 
     #[test]
