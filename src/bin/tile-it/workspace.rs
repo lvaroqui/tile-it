@@ -364,6 +364,13 @@ impl Workspace {
 
         let layout = self.layout.of(&self.plan);
         group("tiles").show(ui, |ui| {
+            ui.strong("Total needed");
+            ui.horizontal(|ui| {
+                ui.strong(layout.needed.to_string());
+                let surface = layout.needed as f64 * self.plan.tiling.tile.area();
+                ui.label(format!("({})", square_meters(surface)));
+            });
+            ui.end_row();
             for (name, count) in [
                 ("Whole tiles", layout.whole_count()),
                 ("Cut tiles", layout.cut_count()),
@@ -372,17 +379,6 @@ impl Workspace {
                 ui.label(count.to_string());
                 ui.end_row();
             }
-            ui.strong("Total needed").on_hover_text(
-                "With the cuts reused where they fit without being turned, \
-                 which would reverse their clips",
-            );
-            ui.strong(layout.needed.to_string());
-            ui.end_row();
-            ui.strong("Surface")
-                .on_hover_text("Of all the tiles needed, before they are cut: what to order");
-            let surface = layout.needed as f64 * self.plan.tiling.tile.area();
-            ui.strong(square_meters(surface));
-            ui.end_row();
         });
     }
 
