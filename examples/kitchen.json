@@ -256,7 +256,7 @@
       "width": 214.0
     },
     "joint": 0.0,
-    "saw": 3.0,
+    "saw": 10.0,
     "angle": 0.0,
     "length_cut": 0.0,
     "width_cut": 0.0,
@@ -267,7 +267,7 @@
       },
       "offcuts": {
         "min_length": 300.0,
-        "min_spacing": 200.0
+        "min_spacing": 396.0
       }
     }
   }
